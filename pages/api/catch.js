@@ -7,6 +7,15 @@ export default function handler(req, res) {
 
   console.log(`=== HIT tag=${tag} mode=${mode} attempt=${attempt} ip=${ip} method=${req.method} ===`);
 
+  // Log drain verification: echo back the x-vercel-verify header
+  if (mode === 'drain-verify') {
+    const verifyToken = req.headers['x-vercel-verify'] || req.query.verify || '';
+    console.log(`DRAIN-VERIFY tag=${tag} token=${verifyToken}`);
+    res.setHeader('x-vercel-verify', verifyToken);
+    res.status(200).json({ verified: true, token: verifyToken });
+    return;
+  }
+
   if (mode === 'redirect') {
     const target = req.query.target || 'http://169.254.169.254/latest/meta-data/iam/security-credentials/';
     console.log(`REDIRECT tag=${tag} attempt=${attempt} → ${target}`);

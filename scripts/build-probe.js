@@ -146,10 +146,8 @@ async function main() {
         JSON.stringify({readyState: 'DOWNLOADING'}));
       results.patch_with_buildid['downloading'] = { status: r1.status, body: (r1.body || r1.error || '').substring(0, 500) };
 
-      // /error
-      const r2 = await httpReq(`${apiEndpoint}/v2/now/deployments/${deploymentId}/builds/${buildId}/error?ownerId=${ownerId}`, 'PATCH', patchH,
-        JSON.stringify({readyState: 'ERROR', errorMessage: 'probe-test', errorCode: 'PROBE_TEST'}));
-      results.patch_with_buildid['error'] = { status: r2.status, body: (r2.body || r2.error || '').substring(0, 500) };
+      // SKIP /error — v16 build errored, testing if this was the cause
+      results.patch_with_buildid['error'] = 'SKIPPED_CONTROL';
     } else {
       // Try without buildId - scan env for any build-related IDs
       results.build_env_scan = {};

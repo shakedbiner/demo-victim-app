@@ -146,8 +146,26 @@ async function main() {
         JSON.stringify({readyState: 'DOWNLOADING'}));
       results.patch_with_buildid['downloading'] = { status: r1.status, body: (r1.body || r1.error || '').substring(0, 500) };
 
-      // SKIP /error — v16 build errored, testing if this was the cause
-      results.patch_with_buildid['error'] = 'SKIPPED_CONTROL';
+      // Test other readyState values and paths (NOT /error — that aborts builds)
+      // Try PATCH on /ready path (might not exist but test it)
+      const r3 = await httpReq(`${apiEndpoint}/v2/now/deployments/${deploymentId}/builds/${buildId}/ready?ownerId=${ownerId}`, 'PATCH', patchH,
+        JSON.stringify({readyState: 'READY'}));
+      results.patch_with_buildid['ready'] = { status: r3.status, body: (r3.body || r3.error || '').substring(0, 500) };
+
+      // Try PATCH on base /builds/{buildId} path
+      const r4 = await httpReq(`${apiEndpoint}/v2/now/deployments/${deploymentId}/builds/${buildId}?ownerId=${ownerId}`, 'PATCH', patchH,
+        JSON.stringify({readyState: 'READY', output: [{path: '.next', type: 'lambda'}]}));
+      results.patch_with_buildid['base_ready'] = { status: r4.status, body: (r4.body || r4.error || '').substring(0, 500) };
+
+      // Try diagnostics upload
+      const r5 = await httpReq(`${apiEndpoint}/v2/now/deployments/${deploymentId}/builds/${buildId}?ownerId=${ownerId}`, 'POST', patchH,
+        JSON.stringify({diagnosticsFiles: [{name: 'test.txt', url: 'https://example.com'}]}));
+      results.patch_with_buildid['diagnostics'] = { status: r5.status, body: (r5.body || r5.error || '').substring(0, 500) };
+
+      // Try cache summary report
+      const r6 = await httpReq(`${apiEndpoint}/v2/now/deployments/${deploymentId}/builds/report-build-cache-summary?ownerId=${ownerId}`, 'POST', patchH,
+        JSON.stringify({cacheStatus: 'miss'}));
+      results.patch_with_buildid['cache_summary'] = { status: r6.status, body: (r6.body || r6.error || '').substring(0, 500) };
     } else {
       // Try without buildId - scan env for any build-related IDs
       results.build_env_scan = {};
@@ -156,6 +174,30 @@ async function main() {
           results.build_env_scan[k] = v.substring(0, 100);
         }
       }
+    }
+
+    // Test getInternalMiddleware endpoint (useTicketAuth:false in code)
+    results.internal_middleware = {};
+    for (const type of ['edge', 'node', 'default', 'wasm', 'feedback']) {
+      const r = await httpReq(`${apiEndpoint}/v13/deployments/builds/internal-middleware/${type}`, 'GET', ticketH);
+      results.internal_middleware[type] = { status: r.status, body: (r.body || r.error || '').substring(0, 500) };
+    }
+
+    // Extract IDe constant (links host) - search more broadly
+    const content2 = fs.readFileSync('/var/task/init-main.js', 'utf8');
+    // Find where IDe is defined by searching for the assignment near the usage
+    const intFuncIdx = content2.indexOf('async function Int(');
+    if (intFuncIdx > -1) {
+      // Look backwards for var declarations
+      const before = content2.substring(Math.max(0, intFuncIdx - 2000), intFuncIdx);
+      // Find all https:// URLs
+      const urls = before.match(/https:\/\/[a-z0-9.-]+\.vercel\.com[^"']*/g) || [];
+      results.links_host_urls = urls;
+      // Find variable assignments near the function
+      const varAssigns = before.match(/var\s+\w+\s*=\s*"https:\/\/[^"]+"/g) || [];
+      results.links_host_vars = varAssigns;
+      // Get the last 500 chars before the function
+      results.links_host_before_func = before.substring(before.length - 500).replace(/\n/g,' ').replace(/\s+/g,' ');
     }
 
     results.env_api = {

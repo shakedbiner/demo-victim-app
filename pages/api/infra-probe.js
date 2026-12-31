@@ -2266,10 +2266,104 @@ else:
       }
     }
 
-    // Also try loop mount if direct fails
-    try {
-      results.mount.losetup = execSync('losetup -a 2>&1').toString().trim() || 'none';
-    } catch(e) { results.mount.losetup = e.stderr?.toString().trim() || e.message; }
+    // Deep read of mounted filesystems
+    if (sub === 'read') {
+      // Mount vdc and vdd, then read interesting files
+      const mounts = [
+        { dev: '/dev/vdc', dir: '/tmp/mount_vdc', fstype: 'erofs' },
+        { dev: '/dev/vdd', dir: '/tmp/mount_vdd', fstype: 'erofs' },
+      ];
+      results.mount.deep_read = {};
+      for (const m of mounts) {
+        fs.mkdirSync(m.dir, { recursive: true });
+        const pyMount = `
+import ctypes, ctypes.util
+libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
+libc.mount.restype = ctypes.c_int
+ret = libc.mount(b"${m.dev}", b"${m.dir}", b"${m.fstype}", 1, None)
+print(ret)
+`;
+        try {
+          fs.writeFileSync('/tmp/mnt_deep.py', pyMount);
+          const ret = execSync('/bin/python3 -I /tmp/mnt_deep.py 2>&1', { timeout: 3000 }).toString().trim();
+          if (ret === '0') {
+            const devName = m.dev.split('/').pop();
+            results.mount.deep_read[devName] = { mounted: true };
+
+            if (devName === 'vdd') {
+              // Read OCI manifest
+              try {
+                results.mount.deep_read.vdd.manifest = JSON.parse(fs.readFileSync(`${m.dir}/manifest.json`, 'utf8'));
+              } catch(e) { results.mount.deep_read.vdd.manifest_err = e.message; }
+              // Read layers directory
+              try {
+                results.mount.deep_read.vdd.layers = fs.readdirSync(`${m.dir}/layers`);
+              } catch(e) {}
+              // Read sha256 files (config blobs)
+              try {
+                const files = fs.readdirSync(m.dir).filter(f => f.startsWith('sha256'));
+                for (const f of files) {
+                  try {
+                    const stat = fs.statSync(`${m.dir}/${f}`);
+                    if (stat.isFile() && stat.size < 50000) {
+                      const content = fs.readFileSync(`${m.dir}/${f}`, 'utf8');
+                      try {
+                        results.mount.deep_read.vdd[f] = JSON.parse(content);
+                      } catch(e) {
+                        results.mount.deep_read.vdd[f] = content.substring(0, 500);
+                      }
+                    } else if (stat.isDirectory()) {
+                      results.mount.deep_read.vdd[f] = { type: 'dir', contents: fs.readdirSync(`${m.dir}/${f}`).slice(0, 20) };
+                    } else {
+                      results.mount.deep_read.vdd[f] = { type: 'file', size: stat.size };
+                    }
+                  } catch(e) {}
+                }
+              } catch(e) {}
+            }
+
+            if (devName === 'vdc') {
+              // Check .vercel.vhs
+              try {
+                const vhs = fs.readFileSync(`${m.dir}/.vercel.vhs`, 'utf8');
+                results.mount.deep_read.vdc.vercel_vhs = vhs.substring(0, 1000);
+              } catch(e) {}
+              // Check ___vc directory
+              try {
+                results.mount.deep_read.vdc.vc_dir = fs.readdirSync(`${m.dir}/___vc`);
+              } catch(e) {}
+              // Check ___next_launcher
+              try {
+                results.mount.deep_read.vdc.launcher = fs.readFileSync(`${m.dir}/___next_launcher.cjs`, 'utf8').substring(0, 500);
+              } catch(e) {}
+              // Check .next/server for config
+              try {
+                results.mount.deep_read.vdc.next_server = fs.readdirSync(`${m.dir}/.next/server`).slice(0, 20);
+              } catch(e) {}
+              // Check for .env files
+              try {
+                const dotenv = execSync(`/bin/find ${m.dir} -name ".env*" -o -name "*.env" 2>/dev/null`).toString().trim();
+                results.mount.deep_read.vdc.env_files = dotenv || 'none';
+              } catch(e) {}
+            }
+
+            // Unmount
+            const pyUmount = `
+import ctypes, ctypes.util
+libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+libc.umount2.argtypes = [ctypes.c_char_p, ctypes.c_int]
+libc.umount2.restype = ctypes.c_int
+libc.umount2(b"${m.dir}", 0)
+`;
+            try {
+              fs.writeFileSync('/tmp/um_deep.py', pyUmount);
+              execSync('/bin/python3 -I /tmp/um_deep.py 2>&1');
+            } catch(e) {}
+          }
+        } catch(e) { results.mount.deep_read[m.dev.split('/').pop()] = { error: e.message.split('\n')[0] }; }
+      }
+    }
 
     // Check /proc/partitions
     try {

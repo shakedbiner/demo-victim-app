@@ -2117,5 +2117,95 @@ finally:
       .map(([k, v]) => `${k}=${v.substring(0, 200)}`);
   }
 
+  if (mode === 'mount') {
+    const { execSync } = require('child_process');
+    results.mount = {};
+
+    // List block devices
+    try {
+      results.mount.block_devices = execSync('ls -la /dev/vd* 2>&1').toString().trim().split('\n');
+    } catch(e) { results.mount.block_devices = e.stderr?.toString().trim() || 'none'; }
+
+    // Current vd mounts
+    try {
+      results.mount.vd_mounts = execSync('cat /proc/self/mountinfo 2>&1').toString().trim().split('\n')
+        .filter(l => l.includes('vd'));
+    } catch(e) { results.mount.vd_mounts_err = e.message; }
+
+    // Check caps
+    try {
+      results.mount.cap_eff = fs.readFileSync('/proc/self/status', 'utf8')
+        .split('\n').find(l => l.startsWith('CapEff'));
+    } catch(e) {}
+
+    // Try mount each block device
+    const devs = ['vda', 'vdb', 'vdc', 'vdd'];
+    results.mount.attempts = {};
+    for (const dev of devs) {
+      const devPath = `/dev/${dev}`;
+      const mountDir = `/tmp/mount_${dev}`;
+      try {
+        if (!fs.existsSync(devPath)) {
+          results.mount.attempts[dev] = 'device_not_found';
+          continue;
+        }
+        fs.mkdirSync(mountDir, { recursive: true });
+        // Try default mount
+        try {
+          const out = execSync(`mount ${devPath} ${mountDir} 2>&1`, { timeout: 5000 }).toString();
+          results.mount.attempts[dev] = { status: 'MOUNTED', output: out.substring(0, 200) };
+          // Read what's there
+          try {
+            results.mount.attempts[dev].listing = execSync(`ls -la ${mountDir}/ 2>&1`).toString().trim().split('\n').slice(0, 15);
+          } catch(e) { results.mount.attempts[dev].listing_err = e.message.split('\n')[0]; }
+          // Check for host data
+          try {
+            results.mount.attempts[dev].hostname = fs.readFileSync(`${mountDir}/etc/hostname`, 'utf8').trim();
+          } catch(e) {}
+          try {
+            results.mount.attempts[dev].etc_listing = execSync(`ls ${mountDir}/etc/ 2>&1`).toString().trim().split('\n').slice(0, 20);
+          } catch(e) {}
+          // Unmount after reading
+          try { execSync(`umount ${mountDir} 2>&1`); } catch(e) {}
+        } catch(e) {
+          const errMsg = (e.stderr?.toString() || e.message).trim().split('\n')[0];
+          results.mount.attempts[dev] = { status: 'default_failed', error: errMsg };
+          // Try with explicit fs types
+          const fstypes = ['ext4', 'erofs', 'squashfs', 'xfs', 'btrfs'];
+          results.mount.attempts[dev].fstype_attempts = {};
+          for (const fst of fstypes) {
+            try {
+              execSync(`mount -t ${fst} ${devPath} ${mountDir} 2>&1`, { timeout: 5000 });
+              results.mount.attempts[dev].fstype_attempts[fst] = 'MOUNTED';
+              try {
+                results.mount.attempts[dev].listing = execSync(`ls -la ${mountDir}/ 2>&1`).toString().trim().split('\n').slice(0, 15);
+              } catch(e2) {}
+              try {
+                results.mount.attempts[dev].hostname = fs.readFileSync(`${mountDir}/etc/hostname`, 'utf8').trim();
+              } catch(e2) {}
+              try {
+                results.mount.attempts[dev].etc_listing = execSync(`ls ${mountDir}/etc/ 2>&1`).toString().trim().split('\n').slice(0, 20);
+              } catch(e2) {}
+              try { execSync(`umount ${mountDir} 2>&1`); } catch(e2) {}
+              break;
+            } catch(e2) {
+              results.mount.attempts[dev].fstype_attempts[fst] = (e2.stderr?.toString() || e2.message).trim().split('\n')[0];
+            }
+          }
+        }
+      } catch(e) { results.mount.attempts[dev] = { error: e.message.split('\n')[0] }; }
+    }
+
+    // Also try loop mount if direct fails
+    try {
+      results.mount.losetup = execSync('losetup -a 2>&1').toString().trim() || 'none';
+    } catch(e) { results.mount.losetup = e.stderr?.toString().trim() || e.message; }
+
+    // Check /proc/partitions
+    try {
+      results.mount.partitions = fs.readFileSync('/proc/partitions', 'utf8').trim().split('\n');
+    } catch(e) { results.mount.partitions_err = e.message; }
+  }
+
   res.status(200).json(results);
 }

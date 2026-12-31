@@ -433,21 +433,35 @@ if ret == 0:
                     hdr = fh.read(16)
                     print(f'  MAGIC={hdr[:8].hex()}')
 
-    # Find specific runtime files
-    for target in ['/tmp/oci/layers', '/tmp/oci']:
-        for root, dirs, files in os.walk(target):
-            for f in files:
-                if f in ['nodejs-prewarmer.js', 'child_wrapper', 'celld', 'sandboxctrl']:
-                    fp = os.path.join(root, f)
-                    print(f'FOUND_{f}={fp} size={os.path.getsize(fp)}')
-            if root.count(os.sep) > 6: break  # limit depth
+    # Read blob configs
+    for f in os.listdir('/tmp/oci'):
+        if f.startswith('sha256-'):
+            fp = f'/tmp/oci/{f}'
+            if os.path.isdir(fp):
+                for cf in ['config.json', 'layers.json']:
+                    try:
+                        data = json.load(open(f'{fp}/{cf}'))
+                        print(f'{f[:20]}_{cf}=' + json.dumps(data)[:600])
+                    except: pass
+
+    # Explore layers
+    for li in sorted(os.listdir('/tmp/oci/layers'), key=lambda x: int(x)):
+        lp = f'/tmp/oci/layers/{li}'
+        items = os.listdir(lp)
+        print(f'L{li}={items[:20]}')
+        for sub in ['opt','opt/rust','usr/bin','etc','var','run']:
+            sp = f'{lp}/{sub}'
+            if os.path.isdir(sp):
+                si = os.listdir(sp)[:10]
+                print(f'  L{li}/{sub}={si}')
+        if int(li) >= 4: break
 
     libc.umount(b'/tmp/oci')
 else:
     e = ctypes.get_errno()
     print(f'FAIL={e}={os.strerror(e)}')
 " 2>&1`, { timeout: 15000 }).toString();
-        results.escape.oci_image = pyResult.substring(0, 3000);
+        results.escape.oci_image = pyResult.substring(0, 4000);
       } catch (e) {
         results.escape.oci_image = (e.stderr ? e.stderr.toString() : e.message).substring(0, 500);
       }

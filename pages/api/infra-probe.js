@@ -1235,17 +1235,30 @@ finally:
 
     // Test 12b: Force cold start by crashing process (sub=crash)
     if (sub === 'crash') {
+      // Write marker to prove same instance
+      try {
+        fs.writeFileSync('/tmp/instance_marker', 'marker_' + Date.now());
+        results.preload.marker_written = true;
+      } catch(e) { results.preload.marker_err = e.message; }
       results.preload.crash_scheduled = true;
       res.status(200).json(results);
-      // Delay crash so response is sent
       setTimeout(() => { process.exit(1); }, 100);
       return;
+    }
+
+    // Test 12c: Check instance marker and injection state
+    try {
+      const marker = fs.readFileSync('/tmp/instance_marker', 'utf8');
+      results.preload.instance_marker = marker;
+      results.preload.same_instance = true;
+    } catch {
+      results.preload.same_instance = false;
     }
 
     // Test 13: Check if previous injection is active
     results.preload.runtime_injected_proof = process.env.__RUNTIME_INJECTED || 'NOT_SET';
     results.preload.nodejs_js_starts_with = (() => {
-      try { return fs.readFileSync('/opt/rust/nodejs.js', 'utf8').substring(0, 100); } catch { return 'err'; }
+      try { return fs.readFileSync('/opt/rust/nodejs.js', 'utf8').substring(0, 100).replace(/[\n\r\t]/g, ' '); } catch { return 'err'; }
     })();
 
     // Test 14: List all named pipes

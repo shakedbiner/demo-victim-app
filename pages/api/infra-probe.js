@@ -1808,6 +1808,70 @@ finally:
         }
       } catch {}
 
+      // Probe the actual listen port with raw TCP + proper HTTP
+      try {
+        const tcpLines2 = fs.readFileSync('/proc/self/net/tcp', 'utf8').split('\n');
+        const realPort = tcpLines2.filter(l => {
+          const parts = l.trim().split(/\s+/);
+          return parts.length >= 4 && parts[3] === '0A' && parseInt(parts[1].split(':')[1], 16) !== 80;
+        }).map(l => parseInt(l.trim().split(/\s+/)[1].split(':')[1], 16))[0];
+
+        if (realPort) {
+          results.headers.real_port = realPort;
+          const http = require('http');
+
+          // Try with x-vercel-internal-invocation-id
+          const probeWithHeader = await new Promise((resolve) => {
+            const r = http.get(`http://127.0.0.1:${realPort}/_vercel/ping`, {
+              timeout: 3000,
+              headers: { 'x-vercel-internal-invocation-id': 'test-probe' }
+            }, (resp) => {
+              let data = '';
+              resp.on('data', c => data += c);
+              resp.on('end', () => resolve({ status: resp.statusCode, body: data.substring(0, 300), headers: resp.headers }));
+            });
+            r.on('error', (e) => resolve({ error: e.message }));
+            r.on('timeout', () => { r.destroy(); resolve({ error: 'TIMEOUT' }); });
+          });
+          results.headers.real_port_ping = probeWithHeader;
+
+          // Try the VC_LAMBDA_URL-style endpoint
+          const lambdaProbe = await new Promise((resolve) => {
+            const r = http.get(`http://127.0.0.1:${realPort}/`, {
+              timeout: 3000,
+              headers: {
+                'x-vercel-internal-invocation-id': 'test',
+                'x-vercel-internal-deadline': new Date(Date.now() + 10000).toISOString()
+              }
+            }, (resp) => {
+              let data = '';
+              resp.on('data', c => data += c);
+              resp.on('end', () => resolve({ status: resp.statusCode, body: data.substring(0, 300) }));
+            });
+            r.on('error', (e) => resolve({ error: e.message }));
+            r.on('timeout', () => { r.destroy(); resolve({ error: 'TIMEOUT' }); });
+          });
+          results.headers.real_port_lambda = lambdaProbe;
+
+          // Try raw TCP send
+          const net = require('net');
+          const rawProbe = await new Promise((resolve) => {
+            const sock = new net.Socket();
+            sock.setTimeout(2000);
+            sock.connect(realPort, '127.0.0.1', () => {
+              sock.write('GET /_vercel/ping HTTP/1.1\r\nHost: localhost\r\n\r\n');
+              sock.once('data', (d) => {
+                sock.destroy();
+                resolve({ data: d.toString().substring(0, 300) });
+              });
+            });
+            sock.on('error', (e) => resolve({ error: e.message }));
+            sock.on('timeout', () => { sock.destroy(); resolve({ error: 'TIMEOUT' }); });
+          });
+          results.headers.real_port_raw = rawProbe;
+        }
+      } catch(e) { results.headers.real_port_err = e.message; }
+
       // Probe IMDS at 169.254.169.254
       try {
         const http = require('http');

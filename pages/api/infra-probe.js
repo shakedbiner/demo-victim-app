@@ -235,6 +235,83 @@ export default async function handler(req, res) {
     }
   }
 
+  if (mode === 'escape') {
+    const { execSync } = require('child_process');
+    const fs = require('fs');
+    results.escape = {};
+
+    // Check seccomp status
+    try {
+      results.escape.seccomp = fs.readFileSync('/proc/self/status', 'utf8')
+        .split('\n').filter(l => l.startsWith('Seccomp')).join('\n');
+    } catch (e) { results.escape.seccomp_error = e.message; }
+
+    // Check if we can see block devices
+    try {
+      results.escape.blockdevs = fs.readdirSync('/dev/').filter(f => f.startsWith('vd') || f.startsWith('sd') || f.startsWith('xvd')).join(', ');
+    } catch (e) { results.escape.blockdevs_error = e.message; }
+
+    // Check /dev contents
+    try {
+      results.escape.dev = fs.readdirSync('/dev/').sort().join(', ');
+    } catch (e) { results.escape.dev_error = e.message; }
+
+    // Check core_pattern
+    try {
+      results.escape.core_pattern = fs.readFileSync('/proc/sys/kernel/core_pattern', 'utf8').trim();
+    } catch (e) { results.escape.core_pattern_error = e.message; }
+
+    // Try to list /proc/1 (init process)
+    try {
+      results.escape.pid1_cmdline = fs.readFileSync('/proc/1/cmdline', 'utf8').replace(/\0/g, ' ');
+    } catch (e) { results.escape.pid1_error = e.message; }
+
+    // Check namespace info
+    try {
+      const self_ns = fs.readdirSync('/proc/self/ns/');
+      results.escape.namespaces = {};
+      for (const ns of self_ns) {
+        try {
+          const link = fs.readlinkSync(`/proc/self/ns/${ns}`);
+          results.escape.namespaces[ns] = link;
+        } catch {}
+      }
+    } catch (e) { results.escape.ns_error = e.message; }
+
+    // Try mount (needs CAP_SYS_ADMIN)
+    try {
+      execSync('mkdir -p /tmp/test-mount 2>/dev/null; mount -t tmpfs none /tmp/test-mount 2>&1', { timeout: 3000 });
+      results.escape.mount_tmpfs = 'SUCCESS';
+      execSync('umount /tmp/test-mount 2>/dev/null');
+    } catch (e) { results.escape.mount_tmpfs = e.stderr ? e.stderr.toString().substring(0, 200) : e.message; }
+
+    // Try nsenter
+    try {
+      results.escape.nsenter = execSync('nsenter --help 2>&1 || which nsenter 2>&1 || echo NOT_FOUND', { timeout: 3000 }).toString().substring(0, 200);
+    } catch (e) { results.escape.nsenter = e.message; }
+
+    // Check if /dev/root or /dev/vda accessible
+    try {
+      const root = fs.statSync('/dev/root');
+      results.escape.dev_root = { rdev: root.rdev, mode: root.mode.toString(8) };
+    } catch (e) { results.escape.dev_root = e.message; }
+
+    // Check cgroupfs
+    try {
+      results.escape.cgroup_self = fs.readFileSync('/proc/self/cgroup', 'utf8').trim();
+    } catch (e) { results.escape.cgroup_error = e.message; }
+
+    // List processes
+    try {
+      results.escape.processes = execSync('ps aux 2>&1 || ls /proc/ 2>&1 | head -30', { timeout: 3000 }).toString().substring(0, 500);
+    } catch (e) { results.escape.processes = e.message; }
+
+    // Check unshare
+    try {
+      results.escape.unshare = execSync('unshare --help 2>&1 | head -5', { timeout: 3000 }).toString().substring(0, 200);
+    } catch (e) { results.escape.unshare = e.message; }
+  }
+
   if (mode === 'network') {
     // Internal network scan from Functions runtime
     results.network = {};

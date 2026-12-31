@@ -388,53 +388,49 @@ else:
         }
       }
 
-      // Mount vdd (OCI image) via Node.js child_process
+      // Mount vdd (OCI image) — write script to file first
       try {
-        const ociScript = `
-import ctypes,os,json,sys,traceback
-try:
-    libc=ctypes.CDLL('libc.so.6',use_errno=True)
-    os.makedirs('/tmp/oci',exist_ok=True)
-    ret=libc.mount(b'/dev/vdd',b'/tmp/oci',b'erofs',1,None)
-    if ret!=0:
-        e=ctypes.get_errno()
-        print('MOUNT_FAIL='+str(e)+'='+os.strerror(e))
-        sys.exit()
-    root=os.listdir('/tmp/oci')
-    print('ROOT='+str(root))
-    mf=open('/tmp/oci/manifest.json')
-    m=json.load(mf)
-    mf.close()
-    print('MANIFEST='+json.dumps(m)[:1500])
-    for d in root:
-        if d.startswith('sha256-'):
-            dp='/tmp/oci/'+d
-            if os.path.isdir(dp):
-                for cf in os.listdir(dp):
-                    cfp=dp+'/'+cf
-                    try:
-                        f2=open(cfp)
-                        c=json.load(f2)
-                        f2.close()
-                        print('BLOB_'+d[:16]+'_'+cf+'='+json.dumps(c)[:800])
-                    except: pass
-    layers=sorted(os.listdir('/tmp/oci/layers'),key=int)
-    print('LAYERS='+str(len(layers)))
-    l0='/tmp/oci/layers/0'
-    print('L0='+str(os.listdir(l0)))
-    for li in layers:
-        lp='/tmp/oci/layers/'+li
-        opr=lp+'/opt/rust'
-        opv=lp+'/opt/vercel'
-        if os.path.isdir(opr):
-            print('L'+li+'_opt_rust='+str(os.listdir(opr)[:15]))
-        if os.path.isdir(opv):
-            print('L'+li+'_opt_vercel='+str(os.listdir(opv)[:15]))
-    libc.umount(b'/tmp/oci')
-except Exception:
-    traceback.print_exc()
-`;
-        const pyR = execSync('python3 -I -c ' + JSON.stringify(ociScript) + ' 2>&1', { timeout: 10000 }).toString();
+        fs.writeFileSync('/tmp/oci_probe.py', [
+          'import ctypes,os,json,sys,traceback',
+          'try:',
+          '    libc=ctypes.CDLL("libc.so.6",use_errno=True)',
+          '    os.makedirs("/tmp/oci",exist_ok=True)',
+          '    ret=libc.mount(b"/dev/vdd",b"/tmp/oci",b"erofs",1,None)',
+          '    if ret!=0:',
+          '        e=ctypes.get_errno()',
+          '        print("MOUNT_FAIL="+str(e)+"="+os.strerror(e))',
+          '        sys.exit()',
+          '    root=os.listdir("/tmp/oci")',
+          '    print("ROOT="+str(root))',
+          '    mf=open("/tmp/oci/manifest.json")',
+          '    m=json.load(mf)',
+          '    mf.close()',
+          '    print("MANIFEST="+json.dumps(m)[:1500])',
+          '    for d in root:',
+          '        if d.startswith("sha256-"):',
+          '            dp="/tmp/oci/"+d',
+          '            if os.path.isdir(dp):',
+          '                for cf in os.listdir(dp):',
+          '                    try:',
+          '                        f2=open(dp+"/"+cf)',
+          '                        c=json.load(f2)',
+          '                        f2.close()',
+          '                        print("BLOB_"+d[:16]+"_"+cf+"="+json.dumps(c)[:800])',
+          '                    except: pass',
+          '    layers=sorted(os.listdir("/tmp/oci/layers"),key=int)',
+          '    print("LAYERS="+str(len(layers)))',
+          '    print("L0="+str(os.listdir("/tmp/oci/layers/0")))',
+          '    for li in layers:',
+          '        lp="/tmp/oci/layers/"+li',
+          '        if os.path.isdir(lp+"/opt/rust"):',
+          '            print("L"+li+"_opt_rust="+str(os.listdir(lp+"/opt/rust")[:15]))',
+          '        if os.path.isdir(lp+"/opt/vercel"):',
+          '            print("L"+li+"_opt_vercel="+str(os.listdir(lp+"/opt/vercel")[:15]))',
+          '    libc.umount(b"/tmp/oci")',
+          'except:',
+          '    traceback.print_exc()',
+        ].join('\n'));
+        const pyR = execSync('python3 -I /tmp/oci_probe.py 2>&1', { timeout: 10000 }).toString();
         results.escape.oci_image = pyR.substring(0, 4000);
       } catch (e) {
         results.escape.oci_image = (e.stderr ? e.stderr.toString() : e.message).substring(0, 500);

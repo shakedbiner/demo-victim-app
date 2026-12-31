@@ -2295,29 +2295,23 @@ print(ret)
             results.mount.deep_read[devName] = { mounted: true };
 
             if (devName === 'vdd') {
-              // Read OCI manifest
               try {
-                results.mount.deep_read.vdd.manifest = JSON.parse(fs.readFileSync(`${m.dir}/manifest.json`, 'utf8'));
+                results.mount.deep_read.vdd.manifest = JSON.parse(fs.readFileSync(`${mDir}/manifest.json`, 'utf8'));
               } catch(e) { results.mount.deep_read.vdd.manifest_err = e.message; }
-              // Read layers directory
               try {
-                results.mount.deep_read.vdd.layers = fs.readdirSync(`${m.dir}/layers`);
+                results.mount.deep_read.vdd.layers = fs.readdirSync(`${mDir}/layers`);
               } catch(e) {}
-              // Read sha256 files (config blobs)
               try {
-                const files = fs.readdirSync(m.dir).filter(f => f.startsWith('sha256'));
+                const files = fs.readdirSync(mDir).filter(f => f.startsWith('sha256'));
                 for (const f of files) {
                   try {
-                    const stat = fs.statSync(`${m.dir}/${f}`);
+                    const stat = fs.statSync(`${mDir}/${f}`);
                     if (stat.isFile() && stat.size < 50000) {
-                      const content = fs.readFileSync(`${m.dir}/${f}`, 'utf8');
-                      try {
-                        results.mount.deep_read.vdd[f] = JSON.parse(content);
-                      } catch(e) {
-                        results.mount.deep_read.vdd[f] = content.substring(0, 500);
-                      }
+                      const content = fs.readFileSync(`${mDir}/${f}`, 'utf8');
+                      try { results.mount.deep_read.vdd[f] = JSON.parse(content); }
+                      catch(e) { results.mount.deep_read.vdd[f] = content.substring(0, 500); }
                     } else if (stat.isDirectory()) {
-                      results.mount.deep_read.vdd[f] = { type: 'dir', contents: fs.readdirSync(`${m.dir}/${f}`).slice(0, 20) };
+                      results.mount.deep_read.vdd[f] = { type: 'dir', contents: fs.readdirSync(`${mDir}/${f}`).slice(0, 20) };
                     } else {
                       results.mount.deep_read.vdd[f] = { type: 'file', size: stat.size };
                     }
@@ -2327,27 +2321,25 @@ print(ret)
             }
 
             if (devName === 'vdc') {
-              // Check .vercel.vhs
               try {
-                const vhs = fs.readFileSync(`${m.dir}/.vercel.vhs`, 'utf8');
+                const vhs = fs.readFileSync(`${mDir}/.vercel.vhs`, 'utf8');
                 results.mount.deep_read.vdc.vercel_vhs = vhs.substring(0, 1000);
-              } catch(e) {}
-              // Check ___vc directory
+              } catch(e) { results.mount.deep_read.vdc.vhs_err = e.message; }
               try {
-                results.mount.deep_read.vdc.vc_dir = fs.readdirSync(`${m.dir}/___vc`);
+                results.mount.deep_read.vdc.vc_dir = fs.readdirSync(`${mDir}/___vc`);
               } catch(e) {}
-              // Check ___next_launcher
               try {
-                results.mount.deep_read.vdc.launcher = fs.readFileSync(`${m.dir}/___next_launcher.cjs`, 'utf8').substring(0, 500);
+                results.mount.deep_read.vdc.launcher = fs.readFileSync(`${mDir}/___next_launcher.cjs`, 'utf8').substring(0, 500);
               } catch(e) {}
-              // Check .next/server for config
               try {
-                results.mount.deep_read.vdc.next_server = fs.readdirSync(`${m.dir}/.next/server`).slice(0, 20);
+                results.mount.deep_read.vdc.next_server = fs.readdirSync(`${mDir}/.next/server`).slice(0, 20);
               } catch(e) {}
-              // Check for .env files
               try {
-                const dotenv = execSync(`/bin/find ${m.dir} -name ".env*" -o -name "*.env" 2>/dev/null`).toString().trim();
+                const dotenv = execSync(`/bin/find ${mDir} -maxdepth 3 -name ".env*" -o -name "*.env" 2>/dev/null`).toString().trim();
                 results.mount.deep_read.vdc.env_files = dotenv || 'none';
+              } catch(e) {}
+              try {
+                results.mount.deep_read.vdc.root_listing = fs.readdirSync(mDir);
               } catch(e) {}
             }
 

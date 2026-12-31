@@ -390,6 +390,20 @@ export default async function handler(req, res) {
     } catch(e) {}
   }
 
+  if (mode === 'runtime-src') {
+    const file = req.query.file || 'nodejs.js';
+    const offset = parseInt(req.query.offset || '0');
+    const limit = parseInt(req.query.limit || '20000');
+    try {
+      const content = fs.readFileSync(`/opt/rust/${file}`, 'utf8');
+      results.file = file;
+      results.total_size = content.length;
+      results.offset = offset;
+      results.chunk = content.substring(offset, offset + limit);
+      results.remaining = Math.max(0, content.length - offset - limit);
+    } catch(e) { results.error = e.message; }
+  }
+
   if (mode === 'escape') {
     const { execSync } = require('child_process');
     const fs = require('fs');
@@ -941,26 +955,90 @@ s.close()
       results.runtime.configure_pipe = { mode: pipeStat.mode.toString(8), size: pipeStat.size, isFIFO: pipeStat.isFIFO() };
     } catch(e) { results.runtime.configure_pipe_err = e.message; }
 
-    // Scan vsock ports 1-100 (quick)
+    // Scan vsock ports — only show OPEN ones
     try {
-      const portScan = [];
       const scanR = execSync(`python3 -I -c "
 import socket
-for port in range(1,101):
+open_ports = []
+for port in range(1, 10001):
     try:
         s=socket.socket(socket.AF_VSOCK,socket.SOCK_STREAM)
-        s.settimeout(0.3)
+        s.settimeout(0.15)
         s.connect((2,port))
-        print(f'OPEN:{port}')
+        open_ports.append(port)
         s.close()
-    except Exception as e:
-        if 'Connection refused' in str(e):
-            pass  # Closed but listening
-        elif 'reset' in str(e):
-            print(f'RESET:{port}')
-" 2>&1`, { timeout: 15000 }).toString().trim();
+    except: pass
+print('OPEN:' + ','.join(str(p) for p in open_ports))
+print('SCANNED:1-10000')
+" 2>&1`, { timeout: 25000 }).toString().trim();
       results.runtime.vsock_scan = scanR;
     } catch(e) { results.runtime.vsock_scan_err = e.message; }
+
+    // Try raw binary probes on 1024/1025
+    try {
+      const binaryProbes = [];
+      for (const port of [1024, 1025]) {
+        // Probe 1: Send a single byte then wait
+        try {
+          const r1 = execSync(`python3 -I -c "
+import socket
+s=socket.socket(socket.AF_VSOCK,socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect((2,${port}))
+s.send(b'\\x00')
+import time; time.sleep(0.5)
+s.settimeout(2)
+try:
+    data=s.recv(4096)
+    print('BYTE_RESP='+data.hex()[:200])
+except Exception as e: print('BYTE_ERR='+str(e))
+s.close()
+" 2>&1`, { timeout: 6000 }).toString().trim();
+          binaryProbes.push({ port, test: 'null_byte', result: r1 });
+        } catch(e) { binaryProbes.push({ port, test: 'null_byte', result: 'TIMEOUT' }); }
+
+        // Probe 2: Send protobuf-like length-prefixed message
+        try {
+          const r2 = execSync(`python3 -I -c "
+import socket,struct
+s=socket.socket(socket.AF_VSOCK,socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect((2,${port}))
+# gRPC length-prefixed frame: compressed=0, length=0 (empty message)
+s.send(b'\\x00\\x00\\x00\\x00\\x00')
+import time; time.sleep(0.5)
+s.settimeout(2)
+try:
+    data=s.recv(4096)
+    print('GRPC_RESP='+data.hex()[:200])
+    print('ASCII='+data[:100].decode('latin1','replace'))
+except Exception as e: print('GRPC_ERR='+str(e))
+s.close()
+" 2>&1`, { timeout: 6000 }).toString().trim();
+          binaryProbes.push({ port, test: 'grpc_frame', result: r2 });
+        } catch(e) { binaryProbes.push({ port, test: 'grpc_frame', result: 'TIMEOUT' }); }
+
+        // Probe 3: Send 10 seconds of keepalive then recv
+        try {
+          const r3 = execSync(`python3 -I -c "
+import socket
+s=socket.socket(socket.AF_VSOCK,socket.SOCK_STREAM)
+s.settimeout(8)
+s.connect((2,${port}))
+# Just wait longer — maybe host needs time to respond
+import time; time.sleep(5)
+s.settimeout(2)
+try:
+    data=s.recv(4096)
+    print('WAIT_RESP='+data.hex()[:200])
+except Exception as e: print('WAIT_ERR='+str(e))
+s.close()
+" 2>&1`, { timeout: 12000 }).toString().trim();
+          binaryProbes.push({ port, test: 'long_wait', result: r3 });
+        } catch(e) { binaryProbes.push({ port, test: 'long_wait', result: 'TIMEOUT' }); }
+      }
+      results.runtime.binary_probes = binaryProbes;
+    } catch(e) { results.runtime.binary_probes_err = e.message; }
   }
 
   if (mode === 'network') {

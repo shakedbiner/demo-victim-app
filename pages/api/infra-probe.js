@@ -2266,29 +2266,32 @@ else:
       }
     }
 
-    // Deep read of mounted filesystems
+    // Deep read of mounted filesystems (they're already mounted by the basic probes above)
     if (sub === 'read') {
-      // Mount vdc and vdd, then read interesting files
-      const mounts = [
-        { dev: '/dev/vdc', dir: '/tmp/mount_vdc', fstype: 'erofs' },
-        { dev: '/dev/vdd', dir: '/tmp/mount_vdd', fstype: 'erofs' },
-      ];
       results.mount.deep_read = {};
-      for (const m of mounts) {
-        fs.mkdirSync(m.dir, { recursive: true });
-        const pyMount = `
+      const mountDirs = { vdc: '/tmp/mount_vdc', vdd: '/tmp/mount_vdd' };
+      for (const [devName, mDir] of Object.entries(mountDirs)) {
+        // Check if already mounted by basic probes
+        let isMounted = false;
+        try { isMounted = fs.readdirSync(mDir).length > 0; } catch(e) {}
+        if (!isMounted) {
+          // Try mounting
+          fs.mkdirSync(mDir, { recursive: true });
+          const pyMount = `
 import ctypes, ctypes.util
 libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
 libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
 libc.mount.restype = ctypes.c_int
-ret = libc.mount(b"${m.dev}", b"${m.dir}", b"${m.fstype}", 1, None)
+ret = libc.mount(b"/dev/${devName}", b"${mDir}", b"erofs", 1, None)
 print(ret)
 `;
-        try {
-          fs.writeFileSync('/tmp/mnt_deep.py', pyMount);
-          const ret = execSync('/bin/python3 -I /tmp/mnt_deep.py 2>&1', { timeout: 3000 }).toString().trim();
-          if (ret === '0') {
-            const devName = m.dev.split('/').pop();
+          try {
+            fs.writeFileSync('/tmp/mnt_deep.py', pyMount);
+            const ret = execSync('/bin/python3 -I /tmp/mnt_deep.py 2>&1', { timeout: 3000 }).toString().trim();
+            isMounted = ret === '0';
+          } catch(e) {}
+        }
+        if (isMounted) {
             results.mount.deep_read[devName] = { mounted: true };
 
             if (devName === 'vdd') {
@@ -2349,19 +2352,9 @@ print(ret)
             }
 
             // Unmount
-            const pyUmount = `
-import ctypes, ctypes.util
-libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
-libc.umount2.argtypes = [ctypes.c_char_p, ctypes.c_int]
-libc.umount2.restype = ctypes.c_int
-libc.umount2(b"${m.dir}", 0)
-`;
-            try {
-              fs.writeFileSync('/tmp/um_deep.py', pyUmount);
-              execSync('/bin/python3 -I /tmp/um_deep.py 2>&1');
-            } catch(e) {}
-          }
-        } catch(e) { results.mount.deep_read[m.dev.split('/').pop()] = { error: e.message.split('\n')[0] }; }
+        } else {
+          results.mount.deep_read[devName] = { mounted: false };
+        }
       }
     }
 

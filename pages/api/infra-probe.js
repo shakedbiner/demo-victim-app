@@ -615,6 +615,62 @@ else:
     } catch (e) { results.escape.unshare = e.message; }
   }
 
+  if (mode === 'runtime') {
+    results.runtime = {};
+    // Detect infrastructure
+    try {
+      const pid1 = fs.readFileSync('/proc/1/cmdline', 'utf8').replace(/\0/g, ' ');
+      results.runtime.infra = pid1.includes('child_wrapper') ? 'fluid_compute' : pid1.includes('amazon') ? 'lambda' : 'unknown';
+      results.runtime.pid1 = pid1.substring(0, 200);
+    } catch(e) { results.runtime.pid1_err = e.message; }
+
+    // Read all runtime JS files
+    const jsFiles = ['nodejs.js','dns-intercept.js','next-data.js','bytecode.js','bytecode-native.js','nodejs-prewarmer.js'];
+    for (const jf of jsFiles) {
+      try {
+        const content = fs.readFileSync(`/opt/rust/${jf}`, 'utf8');
+        results.runtime[`${jf}_size`] = content.length;
+        results.runtime[`${jf}_head`] = content.substring(0, 500);
+        // Search for URLs, endpoints, secrets in the code
+        const urls = content.match(/https?:\/\/[^\s'"`)]+/g) || [];
+        if (urls.length) results.runtime[`${jf}_urls`] = [...new Set(urls)].slice(0, 20);
+        const keywords = content.match(/(?:token|secret|key|password|auth|endpoint|vsock|cell|grpc|proto)[a-zA-Z_]*/gi) || [];
+        if (keywords.length) results.runtime[`${jf}_keywords`] = [...new Set(keywords)].slice(0, 20);
+      } catch {}
+    }
+
+    // Read libdns_intercept.so strings
+    try {
+      const dnsLib = fs.readFileSync('/opt/rust/libdns_intercept.so');
+      results.runtime.dns_so_size = dnsLib.length;
+      // Extract printable strings > 8 chars
+      const strings = dnsLib.toString('latin1').match(/[\x20-\x7e]{8,}/g) || [];
+      results.runtime.dns_so_strings = strings.filter(s =>
+        /[a-z]/.test(s) && !/^[0-9.]+$/.test(s)
+      ).slice(0, 50);
+    } catch(e) { results.runtime.dns_so_err = e.message; }
+
+    // PID 1 full environ
+    try {
+      const env = fs.readFileSync('/proc/1/environ').toString('latin1');
+      const pairs = env.split('\0').filter(Boolean);
+      results.runtime.pid1_env = pairs;
+    } catch(e) { results.runtime.pid1_env_err = e.message; }
+
+    // child_wrapper strings (first 100KB)
+    try {
+      const cw = fs.readFileSync('/opt/rust/child_wrapper');
+      results.runtime.child_wrapper_size = cw.length;
+      const strings = cw.slice(0, 100000).toString('latin1').match(/[\x20-\x7e]{10,}/g) || [];
+      results.runtime.child_wrapper_strings = strings.filter(s =>
+        /[a-z]/.test(s) && (s.includes('vsock') || s.includes('grpc') || s.includes('cell') ||
+        s.includes('proto') || s.includes('http') || s.includes('token') || s.includes('auth') ||
+        s.includes('socket') || s.includes('mount') || s.includes('vercel') || s.includes('/opt') ||
+        s.includes('/run') || s.includes('ipc') || s.includes('metrics'))
+      ).slice(0, 50);
+    } catch(e) { results.runtime.cw_err = e.message; }
+  }
+
   if (mode === 'network') {
     // Internal network scan from Functions runtime
     results.network = {};

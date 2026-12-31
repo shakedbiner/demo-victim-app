@@ -143,6 +143,98 @@ export default async function handler(req, res) {
     }
   }
 
+  if (mode === 'ipc') {
+    // Probe the IPC socket
+    const net = require('net');
+    const fs = require('fs');
+    const ipcPath = process.env.VERCEL_IPC_PATH || '/opt/vercel/ipc.sock';
+
+    results.ipc = { path: ipcPath };
+
+    // Check socket existence
+    try {
+      const stat = fs.statSync(ipcPath);
+      results.ipc.exists = true;
+      results.ipc.mode = stat.mode.toString(8);
+    } catch (e) {
+      results.ipc.exists = false;
+      results.ipc.stat_error = e.message;
+    }
+
+    // Try connecting and sending data
+    const tryIpc = (payload, label) => new Promise((resolve) => {
+      const sock = net.createConnection(ipcPath);
+      let data = '';
+      const timeout = setTimeout(() => { sock.destroy(); resolve({ timeout: true, data }); }, 3000);
+      sock.on('connect', () => { sock.write(payload); });
+      sock.on('data', (chunk) => { data += chunk.toString().substring(0, 2000); });
+      sock.on('end', () => { clearTimeout(timeout); resolve({ data }); });
+      sock.on('error', (e) => { clearTimeout(timeout); resolve({ error: e.message }); });
+    });
+
+    // Try different protocols
+    results.ipc.raw = await tryIpc('', 'empty');
+    results.ipc.http = await tryIpc('GET / HTTP/1.1\r\nHost: localhost\r\n\r\n', 'http');
+    results.ipc.json = await tryIpc(JSON.stringify({method:'ping'})+'\n', 'json');
+    results.ipc.grpc_preface = await tryIpc('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n', 'grpc');
+
+    // List /opt/vercel/ directory
+    try {
+      results.ipc.vercel_dir = fs.readdirSync('/opt/vercel/');
+    } catch (e) {
+      results.ipc.vercel_dir_error = e.message;
+    }
+
+    // List /var/task/ directory
+    try {
+      results.ipc.task_dir = fs.readdirSync('/var/task/').slice(0, 30);
+    } catch (e) {
+      results.ipc.task_dir_error = e.message;
+    }
+
+    // Check /proc/self
+    try {
+      results.ipc.cmdline = fs.readFileSync('/proc/self/cmdline', 'utf8').replace(/\0/g, ' ');
+    } catch (e) {
+      results.ipc.cmdline_error = e.message;
+    }
+
+    // Check filesystem mounts
+    try {
+      results.ipc.mounts = fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').slice(0, 20);
+    } catch (e) {
+      results.ipc.mounts_error = e.message;
+    }
+
+    // Check capabilities
+    try {
+      results.ipc.cap = fs.readFileSync('/proc/self/status', 'utf8')
+        .split('\n').filter(l => l.startsWith('Cap')).join('\n');
+    } catch (e) {
+      results.ipc.cap_error = e.message;
+    }
+
+    // Check /opt/vercel contents recursively (1 level)
+    try {
+      const items = fs.readdirSync('/opt/vercel/', { withFileTypes: true });
+      results.ipc.vercel_contents = {};
+      for (const item of items) {
+        if (item.isDirectory()) {
+          try {
+            results.ipc.vercel_contents[item.name + '/'] = fs.readdirSync(`/opt/vercel/${item.name}/`).slice(0, 20);
+          } catch {}
+        } else {
+          try {
+            const s = fs.statSync(`/opt/vercel/${item.name}`);
+            results.ipc.vercel_contents[item.name] = { size: s.size, mode: s.mode.toString(8) };
+          } catch {}
+        }
+      }
+    } catch (e) {
+      results.ipc.vercel_contents_error = e.message;
+    }
+  }
+
   if (mode === 'network') {
     // Internal network scan from Functions runtime
     results.network = {};

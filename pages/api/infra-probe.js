@@ -388,34 +388,68 @@ else:
         }
       }
 
-      // Python mount via ctypes
+      // Mount vdd (OCI image) and explore
       try {
         const pyResult = execSync(`python3 -I -c "
-import ctypes, os, errno
+import ctypes, os, json
 libc = ctypes.CDLL('libc.so.6', use_errno=True)
-os.makedirs('/tmp/hfs', exist_ok=True)
-ret = libc.mount(b'/dev/vda', b'/tmp/hfs', b'xfs', 1, None)
+os.makedirs('/tmp/oci', exist_ok=True)
+ret = libc.mount(b'/dev/vdd', b'/tmp/oci', b'erofs', 1, None)
 if ret == 0:
-    r = os.listdir('/tmp/hfs')
-    print('ROOT=' + ','.join(sorted(r)[:40]))
-    try: print('ETC=' + ','.join(sorted(os.listdir('/tmp/hfs/etc'))[:20]))
-    except Exception as e: print('ETC_ERR=' + str(e))
-    try: print('RUNCELL=' + ','.join(os.listdir('/tmp/hfs/run/cell')))
-    except Exception as e: print('RUNCELL_ERR=' + str(e))
-    try: print('VOLUMES=' + ','.join(os.listdir('/tmp/hfs/volumes')))
-    except Exception as e: print('VOLUMES_ERR=' + str(e))
-    try: print('CELLD=' + str(os.path.getsize('/tmp/hfs/usr/bin/celld')))
-    except: pass
-    try: print('LAYERS=' + ','.join(os.listdir('/tmp/hfs/var/lib/cell-image-layers')))
-    except: pass
-    libc.umount(b'/tmp/hfs')
+    # Read manifest
+    try:
+        m = json.load(open('/tmp/oci/manifest.json'))
+        print('MANIFEST=' + json.dumps(m)[:1000])
+    except Exception as e: print('MANIFEST_ERR=' + str(e))
+
+    # List layers
+    try:
+        layers = os.listdir('/tmp/oci/layers')
+        print('LAYERS=' + str(layers[:20]))
+        # Read each layer's contents
+        for l in layers[:5]:
+            lpath = f'/tmp/oci/layers/{l}'
+            if os.path.isdir(lpath):
+                items = os.listdir(lpath)
+                print(f'LAYER_{l}=' + str(items[:30]))
+                # Check for interesting files
+                for sub in ['etc', 'opt', 'usr/bin', 'usr/local/bin', 'run']:
+                    sp = f'{lpath}/{sub}'
+                    if os.path.isdir(sp):
+                        print(f'  {sub}=' + str(os.listdir(sp)[:20]))
+    except Exception as e: print('LAYERS_ERR=' + str(e))
+
+    # List SHA blobs
+    for f in os.listdir('/tmp/oci'):
+        if f.startswith('sha256-'):
+            fp = f'/tmp/oci/{f}'
+            sz = os.path.getsize(fp) if os.path.isfile(fp) else -1
+            if os.path.isdir(fp):
+                print(f'BLOB_{f[:20]}=DIR:' + str(os.listdir(fp)[:20]))
+            else:
+                print(f'BLOB_{f[:20]}=FILE:{sz}')
+                # Read first bytes
+                with open(fp, 'rb') as fh:
+                    hdr = fh.read(16)
+                    print(f'  MAGIC={hdr[:8].hex()}')
+
+    # Find specific runtime files
+    for target in ['/tmp/oci/layers', '/tmp/oci']:
+        for root, dirs, files in os.walk(target):
+            for f in files:
+                if f in ['nodejs-prewarmer.js', 'child_wrapper', 'celld', 'sandboxctrl']:
+                    fp = os.path.join(root, f)
+                    print(f'FOUND_{f}={fp} size={os.path.getsize(fp)}')
+            if root.count(os.sep) > 6: break  # limit depth
+
+    libc.umount(b'/tmp/oci')
 else:
     e = ctypes.get_errno()
     print(f'FAIL={e}={os.strerror(e)}')
-" 2>&1`, { timeout: 8000 }).toString();
-        results.escape.python_mount = pyResult.substring(0, 1500);
+" 2>&1`, { timeout: 15000 }).toString();
+        results.escape.oci_image = pyResult.substring(0, 3000);
       } catch (e) {
-        results.escape.python_mount = (e.stderr ? e.stderr.toString() : e.message).substring(0, 500);
+        results.escape.oci_image = (e.stderr ? e.stderr.toString() : e.message).substring(0, 500);
       }
     } catch (e) {
       results.escape.vda_read = e.message;

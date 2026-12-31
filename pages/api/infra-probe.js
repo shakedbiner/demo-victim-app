@@ -1765,6 +1765,85 @@ finally:
         } catch(e) { results.headers.runtime_api[path] = { error: e.message }; }
       }
 
+      // Find actual runtime API port from /proc/self/net/tcp
+      try {
+        const tcpLines = fs.readFileSync('/proc/self/net/tcp', 'utf8').split('\n');
+        results.headers.self_tcp = tcpLines.filter(l => l.includes('0A')).map(l => {
+          const parts = l.trim().split(/\s+/);
+          if (parts.length < 4) return null;
+          const [localHex] = parts[1].split(':');
+          const portHex = parts[1].split(':')[1];
+          const port = parseInt(portHex, 16);
+          const state = parts[3];
+          return { local: parts[1], port, state };
+        }).filter(Boolean).slice(0, 10);
+      } catch(e) { results.headers.self_tcp_err = e.message; }
+
+      // If we find a LISTEN port, try hitting it
+      try {
+        const tcpLines = fs.readFileSync('/proc/self/net/tcp', 'utf8').split('\n');
+        const listenPorts = [];
+        for (const line of tcpLines) {
+          const parts = line.trim().split(/\s+/);
+          if (parts.length >= 4 && parts[3] === '0A') {
+            const port = parseInt(parts[1].split(':')[1], 16);
+            if (port !== 80 && port > 0) listenPorts.push(port);
+          }
+        }
+        results.headers.listen_ports = listenPorts;
+        const http = require('http');
+        for (const port of listenPorts.slice(0, 3)) {
+          try {
+            const r = await new Promise((resolve) => {
+              const req = http.get(`http://127.0.0.1:${port}/`, { timeout: 2000 }, (resp) => {
+                let data = '';
+                resp.on('data', c => data += c);
+                resp.on('end', () => resolve({ port, status: resp.statusCode, body: data.substring(0, 300) }));
+              });
+              req.on('error', (e) => resolve({ port, error: e.message }));
+              req.on('timeout', () => { req.destroy(); resolve({ port, error: 'TIMEOUT' }); });
+            });
+            results.headers[`listen_${port}`] = r;
+          } catch {}
+        }
+      } catch {}
+
+      // Probe IMDS at 169.254.169.254
+      try {
+        const http = require('http');
+        const imdsResp = await new Promise((resolve) => {
+          const r = http.get('http://169.254.169.254/latest/meta-data/', { timeout: 2000 }, (resp) => {
+            let data = '';
+            resp.on('data', c => data += c);
+            resp.on('end', () => resolve({ status: resp.statusCode, body: data.substring(0, 500) }));
+          });
+          r.on('error', (e) => resolve({ error: e.message }));
+          r.on('timeout', () => { r.destroy(); resolve({ error: 'TIMEOUT' }); });
+        });
+        results.headers.imds = imdsResp;
+      } catch(e) { results.headers.imds_err = e.message; }
+
+      // IMDSv2 with token
+      try {
+        const http = require('http');
+        const tokenResp = await new Promise((resolve) => {
+          const r = http.request({
+            hostname: '169.254.169.254', port: 80,
+            path: '/latest/api/token',
+            method: 'PUT', timeout: 2000,
+            headers: { 'X-aws-ec2-metadata-token-ttl-seconds': '21600' }
+          }, (resp) => {
+            let data = '';
+            resp.on('data', c => data += c);
+            resp.on('end', () => resolve({ status: resp.statusCode, body: data.substring(0, 300) }));
+          });
+          r.on('error', (e) => resolve({ error: e.message }));
+          r.on('timeout', () => { r.destroy(); resolve({ error: 'TIMEOUT' }); });
+          r.end();
+        });
+        results.headers.imds_v2 = tokenResp;
+      } catch(e) { results.headers.imds_v2_err = e.message; }
+
       // Try HTTP on host 169.254.1.0:80
       try {
         const hostHttp = await new Promise((resolve) => {

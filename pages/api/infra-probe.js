@@ -1871,7 +1871,6 @@ finally:
           results.headers.real_port_raw = rawProbe;
 
         // Deep probe: more paths on the runtime port with internal headers
-        const http = require('http');
         const paths = ['/__nextjs_original-stack-frame', '/health', '/status', '/__nextjs_launch-editor'];
         for (const path of paths) {
           try {

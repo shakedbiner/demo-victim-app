@@ -2138,70 +2138,118 @@ finally:
         .split('\n').find(l => l.startsWith('CapEff'));
     } catch(e) {}
 
-    // Try mount each block device — capture stderr properly
+    // Read raw block device headers to identify filesystem type
     const devs = ['vda', 'vdb', 'vdc', 'vdd'];
     results.mount.attempts = {};
     for (const dev of devs) {
       const devPath = `/dev/${dev}`;
-      const mountDir = `/tmp/mount_${dev}`;
-      const errFile = `/tmp/mount_${dev}_err`;
       try {
         if (!fs.existsSync(devPath)) {
           results.mount.attempts[dev] = 'device_not_found';
           continue;
         }
-        // Get device info
-        try {
-          results.mount.attempts[dev] = {};
-          results.mount.attempts[dev].file_output = execSync(`file -s ${devPath} 2>&1`, { timeout: 3000 }).toString().trim();
-        } catch(e) { results.mount.attempts[dev] = { file_err: e.message.split('\n')[0] }; }
+        results.mount.attempts[dev] = {};
+        const fd = fs.openSync(devPath, 'r');
+        // Read first 8KB
+        const buf = Buffer.alloc(8192);
+        fs.readSync(fd, buf, 0, 8192, 0);
+        // Read superblock area (1024 offset for ext4)
+        const sbBuf = Buffer.alloc(4096);
+        fs.readSync(fd, sbBuf, 0, 4096, 1024);
 
-        // Get blkid
-        try {
-          results.mount.attempts[dev].blkid = execSync(`blkid ${devPath} 2>&1`, { timeout: 3000 }).toString().trim();
-        } catch(e) { results.mount.attempts[dev].blkid = (e.stdout?.toString() || e.stderr?.toString() || '').trim(); }
+        // Identify filesystem
+        // ext4: magic at offset 0x38 from superblock start = 0xEF53
+        const ext4Magic = sbBuf.readUInt16LE(0x38);
+        // erofs: magic at offset 1024 = 0xE0F5E1E2
+        const erofsMagic = buf.readUInt32LE(1024);
+        // squashfs: magic at offset 0 = 0x73717368 ("hsqs")
+        const sqshMagic = buf.readUInt32LE(0);
+        // xfs: magic at offset 0 = "XFSB"
+        const xfsMagic = buf.toString('ascii', 0, 4);
 
-        fs.mkdirSync(mountDir, { recursive: true });
-        // Try default mount, capture stderr to file
-        try {
-          execSync(`mount ${devPath} ${mountDir} 2>${errFile}`, { timeout: 5000 });
-          results.mount.attempts[dev].status = 'MOUNTED';
-          try {
-            results.mount.attempts[dev].listing = execSync(`ls -la ${mountDir}/ 2>&1`).toString().trim().split('\n').slice(0, 20);
-          } catch(e) {}
-          try {
-            results.mount.attempts[dev].hostname = fs.readFileSync(`${mountDir}/etc/hostname`, 'utf8').trim();
-          } catch(e) {}
-          try {
-            results.mount.attempts[dev].etc_listing = execSync(`ls ${mountDir}/etc/ 2>&1`).toString().trim().split('\n').slice(0, 25);
-          } catch(e) {}
-          try { execSync(`umount ${mountDir} 2>&1`); } catch(e) {}
-        } catch(e) {
-          let stderr = '';
-          try { stderr = fs.readFileSync(errFile, 'utf8').trim(); } catch(e2) {}
-          results.mount.attempts[dev].mount_stderr = stderr || 'empty';
-          results.mount.attempts[dev].status = 'failed';
-          // Try read-only
-          try {
-            execSync(`mount -o ro ${devPath} ${mountDir} 2>${errFile}`, { timeout: 5000 });
-            results.mount.attempts[dev].status = 'MOUNTED_RO';
-            try {
-              results.mount.attempts[dev].listing = execSync(`ls -la ${mountDir}/ 2>&1`).toString().trim().split('\n').slice(0, 20);
-            } catch(e2) {}
-            try { execSync(`umount ${mountDir} 2>&1`); } catch(e2) {}
-          } catch(e2) {
-            let stderr2 = '';
-            try { stderr2 = fs.readFileSync(errFile, 'utf8').trim(); } catch(e3) {}
-            results.mount.attempts[dev].ro_stderr = stderr2 || 'empty';
-          }
-        }
-      } catch(e) { results.mount.attempts[dev] = { error: e.message.split('\n')[0] }; }
+        results.mount.attempts[dev].magic = {
+          ext4: ext4Magic === 0xEF53 ? 'MATCH' : `0x${ext4Magic.toString(16)}`,
+          erofs: erofsMagic === 0xE0F5E1E2 ? 'MATCH' : `0x${erofsMagic.toString(16)}`,
+          squashfs: sqshMagic === 0x73717368 ? 'MATCH' : `0x${sqshMagic.toString(16)}`,
+          xfs: xfsMagic === 'XFSB' ? 'MATCH' : xfsMagic,
+        };
+        results.mount.attempts[dev].first_bytes = buf.toString('hex', 0, 64);
+        results.mount.attempts[dev].superblock_hex = sbBuf.toString('hex', 0, 64);
+        // Check for partition table (GPT at LBA 1 = offset 512)
+        const gptMagic = buf.toString('ascii', 512, 520);
+        results.mount.attempts[dev].gpt = gptMagic === 'EFI PART' ? 'YES' : gptMagic;
+
+        fs.closeSync(fd);
+      } catch(e) { results.mount.attempts[dev] = { read_error: e.message.split('\n')[0] }; }
     }
 
-    // Check dmesg for mount-related messages
-    try {
-      results.mount.dmesg = execSync('dmesg 2>&1 | tail -30').toString().trim().split('\n');
-    } catch(e) { results.mount.dmesg = (e.stderr?.toString() || e.message).trim().split('\n')[0]; }
+    // Try mount via syscall using Node.js native binding (Linux mount syscall)
+    results.mount.syscall_mount = {};
+    for (const dev of devs) {
+      const devPath = `/dev/${dev}`;
+      const mountDir = `/tmp/mount_${dev}`;
+      if (!fs.existsSync(devPath)) continue;
+      fs.mkdirSync(mountDir, { recursive: true });
+
+      // Determine fs type from magic above
+      const magic = results.mount.attempts[dev]?.magic || {};
+      let fsType = null;
+      if (magic.ext4 === 'MATCH') fsType = 'ext4';
+      else if (magic.erofs === 'MATCH') fsType = 'erofs';
+      else if (magic.squashfs === 'MATCH') fsType = 'squashfs';
+      else if (magic.xfs === 'MATCH') fsType = 'xfs';
+
+      // Try native mount via small inline C compiled at runtime
+      // Since we don't have mount binary, compile a tiny C program
+      const cCode = `
+#include <sys/mount.h>
+#include <stdio.h>
+#include <errno.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    const char *src = argv[1];
+    const char *tgt = argv[2];
+    const char *fst = argc > 3 ? argv[3] : NULL;
+    int flags = MS_RDONLY;
+    const char *types[] = {fst, "ext4", "erofs", "squashfs", "xfs", "btrfs", NULL};
+    for (int i = 0; types[i]; i++) {
+        int ret = mount(src, tgt, types[i], flags, NULL);
+        if (ret == 0) {
+            printf("MOUNTED type=%s\\n", types[i]);
+            return 0;
+        }
+        printf("type=%s errno=%d (%s)\\n", types[i], errno, strerror(errno));
+    }
+    return 1;
+}`;
+      try {
+        fs.writeFileSync('/tmp/mnt.c', cCode);
+        execSync('gcc -o /tmp/mnt /tmp/mnt.c 2>&1', { timeout: 5000 });
+        const out = execSync(`/tmp/mnt ${devPath} ${mountDir} ${fsType || ''} 2>&1`, { timeout: 5000 }).toString().trim();
+        results.mount.syscall_mount[dev] = { output: out };
+        // If mounted, read contents
+        if (out.includes('MOUNTED')) {
+          results.mount.syscall_mount[dev].status = 'MOUNTED';
+          try {
+            results.mount.syscall_mount[dev].listing = fs.readdirSync(mountDir).slice(0, 30);
+          } catch(e) {}
+          try {
+            results.mount.syscall_mount[dev].hostname = fs.readFileSync(`${mountDir}/etc/hostname`, 'utf8').trim();
+          } catch(e) {}
+          try {
+            results.mount.syscall_mount[dev].etc = fs.readdirSync(`${mountDir}/etc`).slice(0, 30);
+          } catch(e) {}
+          // Unmount
+          try {
+            const umCode = '#include <sys/mount.h>\n#include <stdio.h>\nint main(int a,char**v){return umount2(v[1],0);}';
+            fs.writeFileSync('/tmp/um.c', umCode);
+            execSync('gcc -o /tmp/um /tmp/um.c && /tmp/um ' + mountDir + ' 2>&1');
+          } catch(e) {}
+        }
+      } catch(e) {
+        results.mount.syscall_mount[dev] = { error: (e.stderr?.toString() || e.message).trim().split('\n').slice(0, 3) };
+      }
+    }
 
     // Also try loop mount if direct fails
     try {

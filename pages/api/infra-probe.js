@@ -388,79 +388,49 @@ else:
         }
       }
 
-      // Mount vdd (OCI image) and explore
+      // Mount vdd (OCI image) — read configs + layer 0 only
       try {
         const pyResult = execSync(`python3 -I -c "
-import ctypes, os, json
-libc = ctypes.CDLL('libc.so.6', use_errno=True)
-os.makedirs('/tmp/oci', exist_ok=True)
-ret = libc.mount(b'/dev/vdd', b'/tmp/oci', b'erofs', 1, None)
-if ret == 0:
-    # Read manifest
-    try:
-        m = json.load(open('/tmp/oci/manifest.json'))
-        print('MANIFEST=' + json.dumps(m)[:1000])
-    except Exception as e: print('MANIFEST_ERR=' + str(e))
-
-    # List layers
-    try:
-        layers = os.listdir('/tmp/oci/layers')
-        print('LAYERS=' + str(layers[:20]))
-        # Read each layer's contents
-        for l in layers[:5]:
-            lpath = f'/tmp/oci/layers/{l}'
-            if os.path.isdir(lpath):
-                items = os.listdir(lpath)
-                print(f'LAYER_{l}=' + str(items[:30]))
-                # Check for interesting files
-                for sub in ['etc', 'opt', 'usr/bin', 'usr/local/bin', 'run']:
-                    sp = f'{lpath}/{sub}'
-                    if os.path.isdir(sp):
-                        print(f'  {sub}=' + str(os.listdir(sp)[:20]))
-    except Exception as e: print('LAYERS_ERR=' + str(e))
-
-    # List SHA blobs
-    for f in os.listdir('/tmp/oci'):
-        if f.startswith('sha256-'):
-            fp = f'/tmp/oci/{f}'
-            sz = os.path.getsize(fp) if os.path.isfile(fp) else -1
-            if os.path.isdir(fp):
-                print(f'BLOB_{f[:20]}=DIR:' + str(os.listdir(fp)[:20]))
-            else:
-                print(f'BLOB_{f[:20]}=FILE:{sz}')
-                # Read first bytes
-                with open(fp, 'rb') as fh:
-                    hdr = fh.read(16)
-                    print(f'  MAGIC={hdr[:8].hex()}')
-
-    # Read blob configs
-    for f in os.listdir('/tmp/oci'):
-        if f.startswith('sha256-'):
-            fp = f'/tmp/oci/{f}'
-            if os.path.isdir(fp):
-                for cf in ['config.json', 'layers.json']:
+import ctypes,os,json,sys
+libc=ctypes.CDLL('libc.so.6',use_errno=True)
+os.makedirs('/tmp/oci',exist_ok=True)
+ret=libc.mount(b'/dev/vdd',b'/tmp/oci',b'erofs',1,None)
+if ret!=0:
+    print(f'FAIL={ctypes.get_errno()}={os.strerror(ctypes.get_errno())}')
+    sys.exit()
+try:
+    print('ROOT='+str(os.listdir('/tmp/oci')))
+    # manifest
+    m=json.load(open('/tmp/oci/manifest.json'))
+    print('MANIFEST='+json.dumps(m)[:1500])
+    # blob configs
+    for d in os.listdir('/tmp/oci'):
+        if d.startswith('sha256-'):
+            dp=f'/tmp/oci/{d}'
+            if os.path.isdir(dp):
+                for cf in os.listdir(dp):
                     try:
-                        data = json.load(open(f'{fp}/{cf}'))
-                        print(f'{f[:20]}_{cf}=' + json.dumps(data)[:600])
+                        c=json.load(open(f'{dp}/{cf}'))
+                        print(f'BLOB_{d[:16]}_{cf}='+json.dumps(c)[:800])
                     except: pass
-
-    # Explore layers
-    for li in sorted(os.listdir('/tmp/oci/layers'), key=lambda x: int(x)):
-        lp = f'/tmp/oci/layers/{li}'
-        items = os.listdir(lp)
-        print(f'L{li}={items[:20]}')
-        for sub in ['opt','opt/rust','usr/bin','etc','var','run']:
-            sp = f'{lp}/{sub}'
-            if os.path.isdir(sp):
-                si = os.listdir(sp)[:10]
-                print(f'  L{li}/{sub}={si}')
-        if int(li) >= 4: break
-
+    # layers index
+    layers=sorted(os.listdir('/tmp/oci/layers'),key=int)
+    print(f'LAYER_COUNT={len(layers)}')
+    # just layer 0 root listing
+    l0=f'/tmp/oci/layers/0'
+    print('L0='+str(os.listdir(l0)))
+    # check opt/rust in each layer
+    for li in layers:
+        lp=f'/tmp/oci/layers/{li}'
+        if os.path.isdir(f'{lp}/opt/rust'):
+            print(f'L{li}_opt_rust='+str(os.listdir(f'{lp}/opt/rust')[:15]))
+        if os.path.isdir(f'{lp}/opt/vercel'):
+            print(f'L{li}_opt_vercel='+str(os.listdir(f'{lp}/opt/vercel')[:15]))
+        if os.path.isdir(f'{lp}/usr/bin'):
+            print(f'L{li}_usr_bin_count={len(os.listdir(f\"{lp}/usr/bin\"))}')
+finally:
     libc.umount(b'/tmp/oci')
-else:
-    e = ctypes.get_errno()
-    print(f'FAIL={e}={os.strerror(e)}')
-" 2>&1`, { timeout: 15000 }).toString();
+" 2>&1`, { timeout: 10000 }).toString();
         results.escape.oci_image = pyResult.substring(0, 4000);
       } catch (e) {
         results.escape.oci_image = (e.stderr ? e.stderr.toString() : e.message).substring(0, 500);

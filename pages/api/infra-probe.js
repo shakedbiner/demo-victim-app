@@ -974,10 +974,10 @@ print('SCANNED:1-10000')
       results.runtime.vsock_scan = scanR;
     } catch(e) { results.runtime.vsock_scan_err = e.message; }
 
-    // Try raw binary probes on 1024/1025
+    // Try raw binary probes on all open ports
     try {
       const binaryProbes = [];
-      for (const port of [1024, 1025]) {
+      for (const port of [1024, 1025, 1026, 2050]) {
         // Probe 1: Send a single byte then wait
         try {
           const r1 = execSync(`python3 -I -c "
@@ -1039,6 +1039,64 @@ s.close()
       }
       results.runtime.binary_probes = binaryProbes;
     } catch(e) { results.runtime.binary_probes_err = e.message; }
+
+    // Probe: Try msgpack, raw protobuf, and check socket state
+    try {
+      const advProbes = [];
+      for (const port of [1024, 1025, 1026, 2050]) {
+        try {
+          const r = execSync(`python3 -I -c "
+import socket,struct,select
+s=socket.socket(socket.AF_VSOCK,socket.SOCK_STREAM)
+s.settimeout(3)
+try:
+    s.connect((2,${port}))
+    # Check socket options
+    so_type = s.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+    so_err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+    print(f'CONN_OK type={so_type} err={so_err}')
+    # Check if readable immediately
+    r,w,x = select.select([s],[s],[s],0.5)
+    print(f'SELECT r={len(r)} w={len(w)} x={len(x)}')
+    # Get peer name
+    try:
+        pn = s.getpeername()
+        print(f'PEER={pn}')
+    except Exception as e: print(f'PEER_ERR={e}')
+    # Get local addr
+    ln = s.getsockname()
+    print(f'LOCAL={ln}')
+    # Send larger protobuf-like payload with service name
+    # Try a gRPC HEADERS frame with path
+    import io
+    # Try sending just the h2 magic preface again but with correct SETTINGS
+    s.send(b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n')
+    # SETTINGS frame type=4 flags=0 stream_id=0
+    settings_frame = b'\\x00\\x00\\x00\\x04\\x00\\x00\\x00\\x00\\x00'
+    s.send(settings_frame)
+    import time; time.sleep(1)
+    r2,_,_ = select.select([s],[],[],2)
+    if r2:
+        data = s.recv(4096)
+        print(f'H2_DATA={data.hex()[:300]}')
+        if len(data) >= 9:
+            flen = int.from_bytes(data[0:3],'big')
+            ftype = data[3]
+            fflags = data[4]
+            sid = int.from_bytes(data[5:9],'big')
+            print(f'FRAME len={flen} type={ftype} flags={fflags} stream={sid}')
+    else:
+        print('NO_RESPONSE_AFTER_H2')
+except Exception as e:
+    print(f'ERR={e}')
+finally:
+    s.close()
+" 2>&1`, { timeout: 10000 }).toString().trim();
+          advProbes.push({ port, result: r });
+        } catch(e) { advProbes.push({ port, result: 'TIMEOUT:'+e.message.substring(0,80) }); }
+      }
+      results.runtime.adv_probes = advProbes;
+    } catch(e) { results.runtime.adv_probes_err = e.message; }
   }
 
   if (mode === 'network') {

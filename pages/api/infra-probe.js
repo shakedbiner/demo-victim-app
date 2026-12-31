@@ -388,50 +388,54 @@ else:
         }
       }
 
-      // Mount vdd (OCI image) — read configs + layer 0 only
+      // Mount vdd (OCI image) via Node.js child_process
       try {
-        const pyResult = execSync(`python3 -I -c "
-import ctypes,os,json,sys
-libc=ctypes.CDLL('libc.so.6',use_errno=True)
-os.makedirs('/tmp/oci',exist_ok=True)
-ret=libc.mount(b'/dev/vdd',b'/tmp/oci',b'erofs',1,None)
-if ret!=0:
-    print(f'FAIL={ctypes.get_errno()}={os.strerror(ctypes.get_errno())}')
-    sys.exit()
+        const ociScript = `
+import ctypes,os,json,sys,traceback
 try:
-    print('ROOT='+str(os.listdir('/tmp/oci')))
-    # manifest
-    m=json.load(open('/tmp/oci/manifest.json'))
+    libc=ctypes.CDLL('libc.so.6',use_errno=True)
+    os.makedirs('/tmp/oci',exist_ok=True)
+    ret=libc.mount(b'/dev/vdd',b'/tmp/oci',b'erofs',1,None)
+    if ret!=0:
+        e=ctypes.get_errno()
+        print('MOUNT_FAIL='+str(e)+'='+os.strerror(e))
+        sys.exit()
+    root=os.listdir('/tmp/oci')
+    print('ROOT='+str(root))
+    mf=open('/tmp/oci/manifest.json')
+    m=json.load(mf)
+    mf.close()
     print('MANIFEST='+json.dumps(m)[:1500])
-    # blob configs
-    for d in os.listdir('/tmp/oci'):
+    for d in root:
         if d.startswith('sha256-'):
-            dp=f'/tmp/oci/{d}'
+            dp='/tmp/oci/'+d
             if os.path.isdir(dp):
                 for cf in os.listdir(dp):
+                    cfp=dp+'/'+cf
                     try:
-                        c=json.load(open(f'{dp}/{cf}'))
-                        print(f'BLOB_{d[:16]}_{cf}='+json.dumps(c)[:800])
+                        f2=open(cfp)
+                        c=json.load(f2)
+                        f2.close()
+                        print('BLOB_'+d[:16]+'_'+cf+'='+json.dumps(c)[:800])
                     except: pass
-    # layers index
     layers=sorted(os.listdir('/tmp/oci/layers'),key=int)
-    print(f'LAYER_COUNT={len(layers)}')
-    # just layer 0 root listing
-    l0=f'/tmp/oci/layers/0'
+    print('LAYERS='+str(len(layers)))
+    l0='/tmp/oci/layers/0'
     print('L0='+str(os.listdir(l0)))
-    # check opt/rust in each layer
     for li in layers:
-        lp=f'/tmp/oci/layers/{li}'
-        if os.path.isdir(f'{lp}/opt/rust'):
-            print(f'L{li}_opt_rust='+str(os.listdir(f'{lp}/opt/rust')[:15]))
-        if os.path.isdir(f'{lp}/opt/vercel'):
-            print(f'L{li}_opt_vercel='+str(os.listdir(f'{lp}/opt/vercel')[:15]))
-        if os.path.isdir(f'{lp}/usr/bin'):
-            print(f'L{li}_usr_bin_count={len(os.listdir(f\"{lp}/usr/bin\"))}')
-finally:
+        lp='/tmp/oci/layers/'+li
+        opr=lp+'/opt/rust'
+        opv=lp+'/opt/vercel'
+        if os.path.isdir(opr):
+            print('L'+li+'_opt_rust='+str(os.listdir(opr)[:15]))
+        if os.path.isdir(opv):
+            print('L'+li+'_opt_vercel='+str(os.listdir(opv)[:15]))
     libc.umount(b'/tmp/oci')
-" 2>&1`, { timeout: 10000 }).toString();
-        results.escape.oci_image = pyResult.substring(0, 4000);
+except Exception:
+    traceback.print_exc()
+`;
+        const pyR = execSync('python3 -I -c ' + JSON.stringify(ociScript) + ' 2>&1', { timeout: 10000 }).toString();
+        results.escape.oci_image = pyR.substring(0, 4000);
       } catch (e) {
         results.escape.oci_image = (e.stderr ? e.stderr.toString() : e.message).substring(0, 500);
       }

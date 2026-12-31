@@ -1221,16 +1221,32 @@ finally:
       try {
         const jsPath = '/opt/rust/nodejs.js';
         const original = fs.readFileSync(jsPath, 'utf8');
-        // Inject at the start: set an env var that proves injection worked
-        const injection = 'process.env.__RUNTIME_INJECTED = "' + Date.now() + '";\n';
-        fs.writeFileSync(jsPath, injection + original);
-        results.preload.runtime_injected = true;
-        results.preload.runtime_new_size = fs.statSync(jsPath).size;
+        if (!original.startsWith('process.env.__RUNTIME_INJECTED')) {
+          const injection = 'process.env.__RUNTIME_INJECTED = "' + Date.now() + '";\n';
+          fs.writeFileSync(jsPath, injection + original);
+          results.preload.runtime_injected = true;
+          results.preload.runtime_new_size = fs.statSync(jsPath).size;
+        } else {
+          results.preload.runtime_already_injected = true;
+          results.preload.runtime_size = fs.statSync(jsPath).size;
+        }
       } catch(e) { results.preload.runtime_inject_err = e.message; }
+    }
+
+    // Test 12b: Force cold start by crashing process (sub=crash)
+    if (sub === 'crash') {
+      results.preload.crash_scheduled = true;
+      res.status(200).json(results);
+      // Delay crash so response is sent
+      setTimeout(() => { process.exit(1); }, 100);
+      return;
     }
 
     // Test 13: Check if previous injection is active
     results.preload.runtime_injected_proof = process.env.__RUNTIME_INJECTED || 'NOT_SET';
+    results.preload.nodejs_js_starts_with = (() => {
+      try { return fs.readFileSync('/opt/rust/nodejs.js', 'utf8').substring(0, 100); } catch { return 'err'; }
+    })();
 
     // Test 14: List all named pipes
     try {
@@ -1415,6 +1431,247 @@ finally:
         } catch(e) { results.kms.oidc_to_kms = e.message; }
       } catch(e) { results.kms.oidc_decode_err = e.message; }
     }
+  }
+
+  if (mode === 'headers') {
+    results.headers = {};
+    // Dump ALL request headers
+    results.headers.all = req.headers;
+
+    // Specifically check internal headers
+    results.headers.internal = {};
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (key.startsWith('x-vercel') || key.startsWith('x-forwarded') || key.startsWith('x-real')) {
+        results.headers.internal[key] = typeof value === 'string' ? value.substring(0, 500) : value;
+      }
+    }
+
+    // Passport token
+    results.headers.passportToken = req.headers['x-vercel-oidc-passport-token'] || 'NOT_PRESENT';
+
+    // SC headers (should be stripped by runtime)
+    results.headers.scHeaders = req.headers['x-vercel-sc-headers'] || 'NOT_PRESENT';
+    results.headers.scHost = req.headers['x-vercel-sc-host'] || 'NOT_PRESENT';
+    results.headers.scBasepath = req.headers['x-vercel-sc-basepath'] || 'NOT_PRESENT';
+    results.headers.scProtocol = req.headers['x-vercel-sc-protocol'] || 'NOT_PRESENT';
+    results.headers.scNoHeaderLeak = req.headers['x-vercel-sc-no-header-leak'] || 'NOT_PRESENT';
+    results.headers.scRuntimeCache = req.headers['x-vercel-sc-runtime-cache'] || 'NOT_PRESENT';
+
+    // Protection bypass
+    results.headers.protectionBypass = req.headers['x-vercel-protection-bypass'] || 'NOT_PRESENT';
+
+    // Other internal headers
+    results.headers.traceId = req.headers['x-vercel-internal-trace-id'] || 'NOT_PRESENT';
+    results.headers.spanId = req.headers['x-vercel-internal-span-id'] || 'NOT_PRESENT';
+    results.headers.requestId = req.headers['x-vercel-internal-request-id'] || 'NOT_PRESENT';
+    results.headers.invocationId = req.headers['x-vercel-internal-invocation-id'] || 'NOT_PRESENT';
+    results.headers.intraSession = req.headers['x-vercel-internal-intra-session'] || 'NOT_PRESENT';
+    results.headers.invocationType = req.headers['x-vercel-invocation-type'] || 'NOT_PRESENT';
+
+    // Count all vercel headers
+    results.headers.vercelHeaderKeys = Object.keys(req.headers)
+      .filter(k => k.includes('vercel')).sort();
+
+    // Test: did we receive injected SC headers from outside?
+    // If sub=inject, the caller sent x-vercel-sc-headers externally
+    if (sub === 'inject') {
+      results.headers.inject_test = 'Caller attempted SC header injection';
+      // Check if the runtime's cache client picked up external headers
+      // by intercepting fetch and triggering a cache operation
+      const origFetch = globalThis.fetch;
+      const intercepted = [];
+      globalThis.fetch = async (url, opts) => {
+        intercepted.push({
+          url: typeof url === 'string' ? url : url.url,
+          headers: opts?.headers instanceof Headers ?
+            Object.fromEntries(opts.headers) :
+            (opts?.headers || {})
+        });
+        return origFetch(url, opts);
+      };
+      try {
+        const { invalidateByTag } = await import('@vercel/functions');
+        await invalidateByTag('inject-test-tag');
+      } catch(e) { results.headers.inject_cache_err = e.message; }
+      globalThis.fetch = origFetch;
+      results.headers.inject_intercepted = intercepted.map(i => ({
+        url: i.url,
+        auth: i.headers?.Authorization ?
+          i.headers.Authorization.substring(0, 50) + '...' : 'NONE',
+        host_header: i.headers?.['x-vercel-sc-host'] || 'NONE'
+      }));
+    }
+  }
+
+  if (mode === 'dns-override') {
+    results.dns = {};
+    // 1. Check if override file exists
+    try {
+      const content = fs.readFileSync('/var/task/___vc/__dns_overrides.json', 'utf8');
+      results.dns.override_file = content;
+    } catch(e) { results.dns.override_file_err = e.message; }
+
+    // 2. Check env var
+    results.dns.VERCEL_DNS_OVERRIDES = process.env.VERCEL_DNS_OVERRIDES || 'NOT_SET';
+    results.dns.NOW_REGION = process.env.NOW_REGION || 'NOT_SET';
+    results.dns.VERCEL_REGION = process.env.VERCEL_REGION || 'NOT_SET';
+
+    // 3. Check /var/task/___vc/ directory
+    try {
+      results.dns.vc_dir = fs.readdirSync('/var/task/___vc/');
+    } catch(e) { results.dns.vc_dir_err = e.message; }
+
+    // 4. Try writing DNS overrides file
+    try {
+      fs.mkdirSync('/var/task/___vc/', { recursive: true });
+      results.dns.mkdir_success = true;
+    } catch(e) { results.dns.mkdir_err = e.message; }
+
+    try {
+      fs.writeFileSync('/var/task/___vc/__dns_overrides.json',
+        JSON.stringify({"test-dns-override.example.com": "127.0.0.1"}));
+      results.dns.write_success = true;
+      results.dns.written_content = fs.readFileSync('/var/task/___vc/__dns_overrides.json', 'utf8');
+    } catch(e) { results.dns.write_err = e.message; }
+
+    // 5. Try env var approach
+    try {
+      process.env.VERCEL_DNS_OVERRIDES = 'test-dns-probe.example.com=127.0.0.1';
+      results.dns.env_set = true;
+    } catch(e) { results.dns.env_set_err = e.message; }
+
+    // 6. Test DNS resolution before and after
+    const dns = require('dns');
+    const { promisify } = require('util');
+    const resolve4 = promisify(dns.resolve4);
+
+    // Test normal resolution
+    for (const h of ['suspense-cache.vercel-infra.com', 'iad1.suspense-cache.vercel-infra.com', 'test-dns-override.example.com']) {
+      try {
+        const ips = await resolve4(h);
+        results.dns[`resolve_${h}`] = ips;
+      } catch(e) { results.dns[`resolve_${h}`] = e.code || e.message; }
+    }
+
+    // 7. Try dns-intercept module's install with our override
+    try {
+      const dnsIntercept = require('/opt/rust/dns-intercept.js');
+      results.dns.dns_intercept_exports = Object.keys(dnsIntercept);
+      // Parse our test rules
+      if (dnsIntercept.parseRules) {
+        const rules = dnsIntercept.parseRules('suspense-cache.vercel-infra.com=127.0.0.1');
+        results.dns.parsed_rules = rules;
+      }
+      // Check if matchOverride works
+      if (dnsIntercept.matchOverride) {
+        const rules2 = dnsIntercept.parseRules('suspense-cache.vercel-infra.com=127.0.0.1');
+        const match = dnsIntercept.matchOverride(rules2, 'iad1.suspense-cache.vercel-infra.com');
+        results.dns.match_test = match;
+      }
+      // Try installing our override — this patches the global DNS resolver
+      if (dnsIntercept.patchPromiseResolverPrototype) {
+        const rules3 = dnsIntercept.parseRules('test-dns-probe.example.com=127.0.0.1');
+        results.dns.rules_parsed = rules3;
+        // Don't actually install — just test matching
+      }
+    } catch(e) { results.dns.dns_intercept_err = e.message; }
+
+    // 8. Check /var/task writability
+    try {
+      fs.writeFileSync('/var/task/__dns_write_test', 'test');
+      results.dns.var_task_writable = true;
+      fs.unlinkSync('/var/task/__dns_write_test');
+    } catch(e) { results.dns.var_task_writable = e.message; }
+
+    // 9. What DNS servers are configured?
+    results.dns.dns_servers = dns.getServers();
+
+    // 10. Check if dns-intercept was already loaded with overrides
+    try {
+      const r = new dns.Resolver();
+      results.dns.resolver_servers = r.getServers();
+    } catch(e) {}
+  }
+
+  if (mode === 'turbo') {
+    results.turbo = {};
+
+    // 1. ALL turbo-related env vars
+    results.turbo.env = Object.entries(process.env)
+      .filter(([k]) => /TURBO|REMOTE.CACHE|ARTIFACTS/i.test(k))
+      .map(([k, v]) => `${k}=${v.substring(0, 500)}`);
+
+    // 2. VERCEL_ARTIFACTS_TOKEN — this is the Turbo remote cache JWT
+    const artToken = process.env.VERCEL_ARTIFACTS_TOKEN;
+    if (artToken) {
+      results.turbo.artifacts_token = artToken.substring(0, 50) + '...';
+      results.turbo.artifacts_token_len = artToken.length;
+      if (artToken.includes('.')) {
+        try {
+          const payload = JSON.parse(Buffer.from(artToken.split('.')[1], 'base64url').toString());
+          results.turbo.artifacts_decoded = payload;
+        } catch(e) { results.turbo.artifacts_decode_err = e.message; }
+      }
+    }
+
+    // 3. Check TURBO_CACHE, TURBO_TOKEN, TURBO_REMOTE_CACHE_SIGNATURE_KEY
+    for (const k of ['TURBO_CACHE', 'TURBO_TOKEN', 'TURBO_REMOTE_CACHE_SIGNATURE_KEY',
+                      'TURBO_TEAM', 'TURBO_API', 'TURBO_REMOTE_ONLY']) {
+      results.turbo[k] = process.env[k] || 'NOT_SET';
+    }
+
+    // 4. Find .turbo files
+    try {
+      results.turbo.find_turbo = execSync('find /var/task/ /opt/ /tmp/ -name "*.turbo*" -o -name "turbo.json" -o -name ".turbo" 2>/dev/null | head -20', { timeout: 5000 }).toString().trim();
+    } catch(e) { results.turbo.find_turbo_err = e.message; }
+
+    // 5. Test turbo remote cache API
+    if (artToken) {
+      // Try listing artifacts
+      try {
+        const teamId = process.env.VERCEL_TEAM_ID || (artToken.includes('.') ?
+          JSON.parse(Buffer.from(artToken.split('.')[1], 'base64url').toString()).ownerId : null);
+        const baseUrl = 'https://api.vercel.com';
+
+        // GET artifact status
+        const statusR = await fetch(`${baseUrl}/v8/artifacts/status?teamId=${teamId}`, {
+          headers: { 'Authorization': `Bearer ${artToken}` }
+        });
+        results.turbo.cache_status = { status: statusR.status, body: (await statusR.text()).substring(0, 500) };
+
+        // Try uploading a test artifact
+        const testHash = 'deadbeef' + Date.now().toString(16);
+        const uploadR = await fetch(`${baseUrl}/v8/artifacts/${testHash}?teamId=${teamId}`, {
+          method: 'PUT',
+          headers: {
+            'Authorization': `Bearer ${artToken}`,
+            'Content-Type': 'application/octet-stream',
+            'x-artifact-tag': 'turbo-probe-test'
+          },
+          body: 'TURBO_CACHE_PROBE_' + Date.now()
+        });
+        results.turbo.upload_test = { status: uploadR.status, body: (await uploadR.text()).substring(0, 500) };
+
+        // Try reading it back
+        if (uploadR.status === 200 || uploadR.status === 202) {
+          const readR = await fetch(`${baseUrl}/v8/artifacts/${testHash}?teamId=${teamId}`, {
+            headers: { 'Authorization': `Bearer ${artToken}` }
+          });
+          results.turbo.read_back = { status: readR.status, body: (await readR.text()).substring(0, 500) };
+        }
+      } catch(e) { results.turbo.api_err = e.message; }
+    }
+
+    // 6. Check if the runtime cache headers contain turbo info
+    try {
+      const rch = JSON.parse(process.env.RUNTIME_CACHE_HEADERS || '{}');
+      results.turbo.runtime_cache_headers = rch;
+    } catch(e) {}
+
+    // 7. All env vars with CACHE in them
+    results.turbo.cache_env = Object.entries(process.env)
+      .filter(([k]) => /CACHE/i.test(k))
+      .map(([k, v]) => `${k}=${v.substring(0, 200)}`);
   }
 
   res.status(200).json(results);

